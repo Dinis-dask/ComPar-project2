@@ -9,7 +9,7 @@
 // so the two sides never need to agree on how the random numbers were
 // produced -- only on what the correct output is for whatever numbers
 // were dumped.
-void fill_random(float* a, int n, float lo, float hi) {
+void fill_random(float* a, const int n, const float lo, const float hi) {
     for (int i = 0; i < n; i++) {
         const float u = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX);
         a[i] = lo + u * (hi - lo);

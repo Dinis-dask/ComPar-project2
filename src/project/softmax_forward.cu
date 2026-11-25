@@ -3,15 +3,17 @@
 // shape (rows = B*NH*T, C = T) so the benchmark number is representative
 // of what this op costs inside the actual attention computation.
 
+#include <cuda_runtime.h>
+#include <cstdlib>
 #include <iostream>
 #include "project.h"
 
 
-__global__ void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
+__global__ static void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
 
 }
 
-void softmax_forward(int version, float* d_out, const float* d_inp, int rows, int C) {
+void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
     switch (version) {
         case 1: {
             int block = 128;

@@ -25,4 +25,4 @@ void softmax_forward_cpu(float* out, const float* inp, int rows, int C);
 // projection and the attention core).
 void attention_forward_cpu(float* out, const float* q, const float* k,
                                           const float* v, int B, int T, int NH, int HS);
-#endif //COMPAR2627_TRANSFORMER_PROJECT2_REFERENCE_H
+#endif //COMPAR2627_TRANSFORMER_REFERENCE_H

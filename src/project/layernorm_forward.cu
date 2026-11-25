@@ -2,19 +2,21 @@
 // weight/bias.
 
 
+#include <cuda_runtime.h>
+#include <cstdlib>
 #include <iostream>
 #include "project.h"
 
-__global__ void layernorm_forward_kernel(float* out, const float* inp,
+__global__ static void layernorm_forward_kernel(float* out, const float* inp,
                                            const float* weight, const float* bias,
                                            int rows, int C, float eps) {
 }
 
 
 
-void layernorm_forward(int version, float* d_out, const float* d_inp,
+void layernorm_forward(const int version, float* d_out, const float* d_inp,
                         const float* d_weight, const float* d_bias,
-                        int rows, int C, float eps) {
+                        const int rows, const int C, const float eps) {
     switch (version) {
         case 1: {
             int block = 128;

@@ -1,5 +1,3 @@
-
-
 #include <cstdio>
 #include <cstdlib>
 #include <gtest/gtest.h>
@@ -8,14 +6,15 @@
 #include "rng.h"
 #include "reference.h"
 
-void residual_forward_test(const int version) {
-    int N = 1 << 20;
-    srand(1234);
+static void residual_forward_test(const int version) {
+    constexpr int N = 1 << 20;
+    // Keep the test inputs reproducible; the fixed seed is intentional.
+    std::srand(1234); // NOLINT(cert-msc51-cpp)
 
-    float* h_a = (float*)malloc(N * sizeof(float));
-    float* h_b = (float*)malloc(N * sizeof(float));
-    float* h_out = (float*)malloc(N * sizeof(float));
-    float* h_ref = (float*)malloc(N * sizeof(float));
+    auto* h_a = static_cast<float*>(std::malloc(N * sizeof(float)));
+    auto* h_b = static_cast<float*>(std::malloc(N * sizeof(float)));
+    auto* h_out = static_cast<float*>(std::malloc(N * sizeof(float)));
+    auto* h_ref = static_cast<float*>(std::malloc(N * sizeof(float)));
     fill_random(h_a, N, -2.0f, 2.0f);
     fill_random(h_b, N, -2.0f, 2.0f);
     residual_forward_cpu(h_ref, h_a, h_b, N);
@@ -35,16 +34,17 @@ void residual_forward_test(const int version) {
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
-    int reps = 100;
+    constexpr int reps = 100;
     cudaEventRecord(start);
-    for (int i = 0; i < reps; i++) residual_forward(version, d_out, d_a, d_b, N);
+    for (int i = 0; i < reps; i++)
+        residual_forward(version, d_out, d_a, d_b, N);
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);
     float ms = 0;
     cudaEventElapsedTime(&ms, start, stop);
-    printf("version %d: %.4f ms/launch (avg over %d)\n", version, ms / reps, reps);
+    printf("version %d: %.4f ms/launch (avg over %d)\n", version, ms / static_cast<float>(reps), reps);
 
-    free(h_a); free(h_b); free(h_out); free(h_ref);
+    std::free(h_a); std::free(h_b); std::free(h_out); std::free(h_ref);
     cudaFree(d_a); cudaFree(d_b); cudaFree(d_out);
 }
 

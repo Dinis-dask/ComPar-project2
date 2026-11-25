@@ -7,25 +7,27 @@
 //
 // This is the centerpiece kernel of the project
 
+#include <cuda_runtime.h>
+#include <cstdlib>
 #include <iostream>
 #include "project.h"
 
 #define MAX_T 256  // must be >= the T used at launch; bump if you need a longer sequence
 
-__global__ void attention_forward_kernel(float* out, const float* q, const float* k,
+__global__ static void attention_forward_kernel(float* out, const float* q, const float* k,
                                            const float* v, int B, int T, int NH, int HS) {
 }
 
 
-void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
-                        const float* d_v, int B, int T, int NH, int HS) {
+void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
+                        const float* d_v, const int B, const int T, const int NH, const int HS) {
     if (T > MAX_T) {
         std::cerr << "attention_forward: T=" << T << " exceeds MAX_T=" << MAX_T
                   << ", bump MAX_T in attention_forward.cu" << std::endl;
         std::exit(1);
     }
-    int total = B * NH * T;
-    int block = 128;  // TODO: test with other values
+    const int total = B * NH * T;
+    const int block = 128;  // TODO: test with other values
     int grid = (total + block - 1) / block;
 
     switch (version) {

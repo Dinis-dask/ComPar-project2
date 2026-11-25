@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -36,27 +37,29 @@ static constexpr float EPS = 1e-5f;
 static constexpr int GPU_REPS = 10;
 
 // Input and weights, shared by the GPU and CPU pipelines.
+namespace {
 struct Params {
     float *x;
     float *ln1_w, *ln1_b, *qkv_w, *attn_proj_w;
     float *ln2_w, *ln2_b, *ffn1_w, *ffn2_w;
 };
+}
 
-static float *to_device(const float *h, size_t n) {
+static float *to_device(const float *h, std::size_t n) {
     float *d;
     CUDA_CHECK(cudaMalloc(&d, n * sizeof(float)));
     CUDA_CHECK(cudaMemcpy(d, h, n * sizeof(float), cudaMemcpyHostToDevice));
     return d;
 }
 
-static float *device_alloc(size_t n) {
+static float *device_alloc(std::size_t n) {
     float *d;
     CUDA_CHECK(cudaMalloc(&d, n * sizeof(float)));
     return d;
 }
 
-static float *host_alloc(size_t n) {
-    return (float *) malloc(n * sizeof(float));
+static float *host_alloc(std::size_t n) {
+    return static_cast<float*>(std::malloc(n * sizeof(float)));
 }
 
 // ----------------------------------------------------------------------
@@ -66,16 +69,17 @@ static float *host_alloc(size_t n) {
 // are directly comparable.
 // ----------------------------------------------------------------------
 static Params make_host_params() {
-    Params h;
-    h.x = host_alloc((size_t) ROWS * C);
-    h.ln1_w = host_alloc(C);
-    h.ln1_b = host_alloc(C);
-    h.qkv_w = host_alloc((size_t) 3 * C * C);
-    h.attn_proj_w = host_alloc((size_t) C * C);
-    h.ln2_w = host_alloc(C);
-    h.ln2_b = host_alloc(C);
-    h.ffn1_w = host_alloc((size_t) FFN * C);
-    h.ffn2_w = host_alloc((size_t) C * FFN);
+    Params h{
+        host_alloc(static_cast<std::size_t>(ROWS) * C),
+        host_alloc(C),
+        host_alloc(C),
+        host_alloc(static_cast<std::size_t>(3) * C * C),
+        host_alloc(C * C),
+        host_alloc(C),
+        host_alloc(C),
+        host_alloc(static_cast<std::size_t>(FFN) * C),
+        host_alloc(C * FFN)
+    };
 
     fill_random(h.x, ROWS * C, -1.0f, 1.0f);
     fill_random(h.ln1_w, C, 0.8f, 1.2f);
@@ -89,16 +93,16 @@ static Params make_host_params() {
     return h;
 }
 
-static void free_host_params(Params &h) {
-    free(h.x);
-    free(h.ln1_w);
-    free(h.ln1_b);
-    free(h.qkv_w);
-    free(h.attn_proj_w);
-    free(h.ln2_w);
-    free(h.ln2_b);
-    free(h.ffn1_w);
-    free(h.ffn2_w);
+static void free_host_params(const Params &h) {
+    std::free(h.x);
+    std::free(h.ln1_w);
+    std::free(h.ln1_b);
+    std::free(h.qkv_w);
+    std::free(h.attn_proj_w);
+    std::free(h.ln2_w);
+    std::free(h.ln2_b);
+    std::free(h.ffn1_w);
+    std::free(h.ffn2_w);
 }
 
 // ----------------------------------------------------------------------
@@ -106,30 +110,33 @@ static void free_host_params(Params &h) {
 // ----------------------------------------------------------------------
 
 // Intermediate device buffers of the GPU forward pass.
+namespace {
 struct GpuBuffers {
     float *ln1_out, *qkv, *q, *k, *v, *attn_out, *attn_proj_out;
     float *resid1, *ln2_out, *ffn1_out, *gelu_out, *ffn2_out, *resid2;
 };
+}
 
 static GpuBuffers make_gpu_buffers() {
-    GpuBuffers b;
-    b.ln1_out = device_alloc((size_t) ROWS * C);
-    b.qkv = device_alloc((size_t) ROWS * 3 * C);
-    b.q = device_alloc((size_t) ROWS * C);
-    b.k = device_alloc((size_t) ROWS * C);
-    b.v = device_alloc((size_t) ROWS * C);
-    b.attn_out = device_alloc((size_t) ROWS * C);
-    b.attn_proj_out = device_alloc((size_t) ROWS * C);
-    b.resid1 = device_alloc((size_t) ROWS * C);
-    b.ln2_out = device_alloc((size_t) ROWS * C);
-    b.ffn1_out = device_alloc((size_t) ROWS * FFN);
-    b.gelu_out = device_alloc((size_t) ROWS * FFN);
-    b.ffn2_out = device_alloc((size_t) ROWS * C);
-    b.resid2 = device_alloc((size_t) ROWS * C);
+    GpuBuffers b{
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * 3 * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * FFN),
+        device_alloc(static_cast<std::size_t>(ROWS) * FFN),
+        device_alloc(static_cast<std::size_t>(ROWS) * C),
+        device_alloc(static_cast<std::size_t>(ROWS) * C)
+    };
     return b;
 }
 
-static void free_gpu_buffers(GpuBuffers &b) {
+static void free_gpu_buffers(const GpuBuffers &b) {
     float *all[] = {
         b.ln1_out, b.qkv, b.q, b.k, b.v, b.attn_out, b.attn_proj_out,
         b.resid1, b.ln2_out, b.ffn1_out, b.gelu_out, b.ffn2_out, b.resid2
@@ -148,11 +155,11 @@ static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, con
     // expects each of Q/K/V as its own contiguous [ROWS, C] buffer, so pull
     // the three C-wide column slices out with a strided 2D device-to-device
     // copy (src pitch 3*C floats/row, dst pitch C floats/row).
-    CUDA_CHECK(cudaMemcpy2D(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * (size_t) C * sizeof(float),
+    CUDA_CHECK(cudaMemcpy2D(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * C * sizeof(float),
                             C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * (size_t) C * sizeof(float),
+    CUDA_CHECK(cudaMemcpy2D(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * C * sizeof(float),
                             C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * (size_t) C * sizeof(float),
+    CUDA_CHECK(cudaMemcpy2D(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * C * sizeof(float),
                             C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
 
     attention_forward(version, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
@@ -170,16 +177,17 @@ static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, con
 // forward pass only (device input -> device output): allocation, the
 // host<->device transfers and the warm-up pass are excluded.
 static void run_gpu(int version, const Params &h, float *out) {
-    Params d;
-    d.x = to_device(h.x, (size_t) ROWS * C);
-    d.ln1_w = to_device(h.ln1_w, C);
-    d.ln1_b = to_device(h.ln1_b, C);
-    d.qkv_w = to_device(h.qkv_w, (size_t) 3 * C * C);
-    d.attn_proj_w = to_device(h.attn_proj_w, (size_t) C * C);
-    d.ln2_w = to_device(h.ln2_w, C);
-    d.ln2_b = to_device(h.ln2_b, C);
-    d.ffn1_w = to_device(h.ffn1_w, (size_t) FFN * C);
-    d.ffn2_w = to_device(h.ffn2_w, (size_t) C * FFN);
+    Params d{
+        to_device(h.x, static_cast<std::size_t>(ROWS) * C),
+        to_device(h.ln1_w, C),
+        to_device(h.ln1_b, C),
+        to_device(h.qkv_w, static_cast<std::size_t>(3) * C * C),
+        to_device(h.attn_proj_w, C * C),
+        to_device(h.ln2_w, C),
+        to_device(h.ln2_b, C),
+        to_device(h.ffn1_w, static_cast<std::size_t>(FFN) * C),
+        to_device(h.ffn2_w, C * FFN)
+    };
     GpuBuffers b = make_gpu_buffers();
 
     cublasHandle_t cublas;
@@ -200,7 +208,7 @@ static void run_gpu(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
     printf("GPU (version %d): %.4f ms/forward pass (avg over %d)\n", version, ms / GPU_REPS, GPU_REPS);
 
-    CUDA_CHECK(cudaMemcpy(out, b.resid2, (size_t) ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
@@ -219,25 +227,25 @@ static void run_gpu(int version, const Params &h, float *out) {
 // CPU baseline. Result written to `out` (ROWS*C floats).
 // ----------------------------------------------------------------------
 static void cpu_forward(const Params &h, float *out) {
-    float *ln1_out = host_alloc((size_t) ROWS * C);
-    float *qkv = host_alloc((size_t) ROWS * 3 * C);
-    float *q = host_alloc((size_t) ROWS * C);
-    float *k = host_alloc((size_t) ROWS * C);
-    float *v = host_alloc((size_t) ROWS * C);
-    float *attn_out = host_alloc((size_t) ROWS * C);
-    float *attn_proj_out = host_alloc((size_t) ROWS * C);
-    float *resid1 = host_alloc((size_t) ROWS * C);
-    float *ln2_out = host_alloc((size_t) ROWS * C);
-    float *ffn1_out = host_alloc((size_t) ROWS * FFN);
-    float *gelu_out = host_alloc((size_t) ROWS * FFN);
-    float *ffn2_out = host_alloc((size_t) ROWS * C);
+    float *ln1_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *qkv = host_alloc(static_cast<std::size_t>(ROWS) * 3 * C);
+    float *q = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *k = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *v = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *attn_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *attn_proj_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *resid1 = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *ln2_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
+    float *ffn1_out = host_alloc(static_cast<std::size_t>(ROWS) * FFN);
+    float *gelu_out = host_alloc(static_cast<std::size_t>(ROWS) * FFN);
+    float *ffn2_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
 
     layernorm_forward_cpu(ln1_out, h.x, h.ln1_w, h.ln1_b, ROWS, C, EPS);
     linear_forward_cpu(qkv, ln1_out, h.qkv_w, ROWS, C, 3 * C);
     for (int r = 0; r < ROWS; r++) {
-        std::copy_n(qkv + (size_t) r * 3 * C + 0 * C, C, q + (size_t) r * C);
-        std::copy_n(qkv + (size_t) r * 3 * C + 1 * C, C, k + (size_t) r * C);
-        std::copy_n(qkv + (size_t) r * 3 * C + 2 * C, C, v + (size_t) r * C);
+        std::copy_n(qkv + static_cast<std::size_t>(r) * 3 * C + 0 * C, C, q + static_cast<std::size_t>(r) * C);
+        std::copy_n(qkv + static_cast<std::size_t>(r) * 3 * C + 1 * C, C, k + static_cast<std::size_t>(r) * C);
+        std::copy_n(qkv + static_cast<std::size_t>(r) * 3 * C + 2 * C, C, v + static_cast<std::size_t>(r) * C);
     }
     attention_forward_cpu(attn_out, q, k, v, B, T, NH, HS);
     linear_forward_cpu(attn_proj_out, attn_out, h.attn_proj_w, ROWS, C, C);
@@ -252,7 +260,7 @@ static void cpu_forward(const Params &h, float *out) {
         ln1_out, qkv, q, k, v, attn_out, attn_proj_out,
         resid1, ln2_out, ffn1_out, gelu_out, ffn2_out
     };
-    for (float *p: all) free(p);
+    for (float *p: all) std::free(p);
 }
 
 static void usage(const char *prog) {
@@ -267,9 +275,10 @@ int main(int argc, char **argv) {
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
     if (device != "gpu" && device != "cpu") usage(argv[0]);
 
-    std::srand(1234);
+    // Keep the pipeline inputs reproducible; the fixed seed is intentional.
+    std::srand(1234); // NOLINT(cert-msc51-cpp)
     Params h = make_host_params();
-    float *ref_out = host_alloc((size_t) ROWS * C);
+    float *ref_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
     int ok = 1;
 
     if (device == "cpu") {
@@ -280,7 +289,7 @@ int main(int argc, char **argv) {
         printf("CPU: %.4f ms/forward pass\n", ms);
     }
     else {
-        float *gpu_out = host_alloc((size_t) ROWS * C);
+        float *gpu_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
         run_gpu(version, h, gpu_out);
 
         // Correctness check against the CPU reference (untimed).
@@ -290,10 +299,10 @@ int main(int argc, char **argv) {
         // of magnitude more than that, suspect the QKV split first.
         cpu_forward(h, ref_out);
         ok = check_tensor(gpu_out, ref_out, ROWS * C, 2e-2f, "block_forward (end-to-end)");
-        free(gpu_out);
+        std::free(gpu_out);
     }
 
-    free(ref_out);
+    std::free(ref_out);
     free_host_params(h);
     return ok ? 0 : 1;
 }

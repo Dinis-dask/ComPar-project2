@@ -1,14 +1,10 @@
-//
-// Created by herve on 24/11/26.
-//
-
 #ifndef COMPAR2627_TRANSFORMER_CUDA_H
 #define COMPAR2627_TRANSFORMER_CUDA_H
 
+#ifdef CHECK
 #include <cstdlib>
 #include <iostream>
 
-#ifdef CHECK
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
     if (err != cudaSuccess) { \
