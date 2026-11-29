@@ -10,6 +10,25 @@
 __global__ static void layernorm_forward_kernel(float* out, const float* inp,
                                            const float* weight, const float* bias,
                                            int rows, int C, float eps) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) { 
+        const float* x = inp + static_cast<std::size_t>(r) * C;
+        float* y = out + static_cast<std::size_t>(r) * C;
+        float mean = 0.0f;
+        for (int c = 0; c < C; c++) mean += x[c];
+        mean /= static_cast<float>(C);
+        float var = 0.0f;
+        for (int c = 0; c < C; c++) {
+            float d = x[c] - mean;
+            var += d * d;
+        }
+        var /= static_cast<float>(C);
+        float rstd = 1.0f / sqrtf(var + eps);
+        for (int c = 0; c < C; c++) {
+            y[c] = (x[c] - mean) * rstd * weight[c] + bias[c];
+        }
+    }
+                                            
 }
 
 
