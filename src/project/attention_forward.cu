@@ -17,7 +17,7 @@
 __global__ static void attention_forward_kernel(float* out, const float* q, const float* k,
                                            const float* v, int B, int T, int NH, int HS) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < B * NH * T) {   /
+    if (idx < B * NH * T) {
         int t = idx % T;
         int h = (idx / T) % NH;
         int b = idx / (T * NH);

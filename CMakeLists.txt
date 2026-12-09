@@ -1,22 +1,10 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.24)
 project(compar-project2 LANGUAGES CXX CUDA)
 
-
-##############################################################
-# Autodetect CUDA architecture(s)
-##############################################################
-
-include(FindCUDA/select_compute_arch)
-CUDA_DETECT_INSTALLED_GPUS(INSTALLED_GPU_CCS_1)
-string(STRIP "${INSTALLED_GPU_CCS_1}" INSTALLED_GPU_CCS_2)
-string(REPLACE " " ";" INSTALLED_GPU_CCS_3 "${INSTALLED_GPU_CCS_2}")
-string(REPLACE "." "" CUDA_ARCH_LIST "${INSTALLED_GPU_CCS_3}")
-SET(CMAKE_CUDA_ARCHITECTURES ${CUDA_ARCH_LIST})
-set_property(GLOBAL PROPERTY CUDA_ARCHITECTURES "${CUDA_ARCH_LIST}")
-
-cuda_select_nvcc_arch_flags(ARCH_FLAGS Auto)
-list(APPEND CUDA_NVCC_FLAGS ${ARCH_FLAGS})
-message("-- CUDA Architecture(s): " ${CMAKE_CUDA_ARCHITECTURES})
+# Automatically detect the RTX 5070 (sm_120) natively
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES native)
+endif()
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -27,9 +15,7 @@ find_package(CUDAToolkit REQUIRED)
 # Output all binaries into the `bin/` directory
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
 
-# Common compiler flags and include directories
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3")
-
+# Include directories
 include_directories(include)
 
 ##############################################################
@@ -52,7 +38,7 @@ set_target_properties(reference PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 add_subdirectory(third_party)
 include_directories(${GTEST_HOME}/googletest/include)
-add_subdirectory (test)
+add_subdirectory(test)
 
 ##############################################################
 # Assemble
