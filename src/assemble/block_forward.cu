@@ -28,7 +28,7 @@
 #include "linear_forward.h"
 
 // Model sizes (the assignment's reference model).
-static constexpr int B = 48, T = 256, C = 256, NH = 4, HS = C / NH, FFN = 4 * C;
+static constexpr int B = 8, T = 128, C = 256, NH = 4, HS = C / NH, FFN = 4 * C;
 static constexpr int ROWS = B * T;
 static constexpr float EPS = 1e-5f;
 
