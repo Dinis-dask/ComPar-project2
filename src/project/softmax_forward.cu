@@ -28,12 +28,14 @@ __global__ static void softmax_forward_kernel(float* out, const float* inp, int 
     }
 }
 
-void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
+// Launcher: enqueues the selected kernel version on `stream` (Phase 2).
+void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C,
+                     cudaStream_t stream) {
     switch (version) {
         case 1: {
             int block = 128;
             int grid = (rows + block - 1) / block;
-            softmax_forward_kernel<<<grid, block>>>(d_out, d_inp, rows, C);
+            softmax_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_inp, rows, C);
             break;
         }
 
@@ -42,4 +44,9 @@ void softmax_forward(const int version, float* d_out, const float* d_inp, const 
             std::exit(1);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Original launcher signature (default stream), kept for the tests and the baseline pipeline.
+void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
+    softmax_forward(version, d_out, d_inp, rows, C, nullptr);
 }

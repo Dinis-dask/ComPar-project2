@@ -51,4 +51,34 @@ void softmax_forward(int version, float* d_out, const float* d_inp, int rows, in
 void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, int B, int T, int NH, int HS);
 
+// ---------------------------------------------------------------------------
+// Stream-aware launchers (Phase 2 -- pipeline optimization).
+//
+// Same operations as above, but the kernel is enqueued on `stream` instead of
+// the legacy default stream, so assemble/block_forward.cu can run independent
+// work concurrently and overlap it with host<->device transfers. The original
+// signatures above are kept unchanged: they simply forward to these overloads
+// with the default stream (nullptr == stream 0).
+//
+// cudaStream_t is forward-declared exactly as in CUDA's driver_types.h so that
+// host-only translation units that include this header (e.g.
+// common/check_tensor.cpp) do not need the CUDA include path.
+// ---------------------------------------------------------------------------
+typedef struct CUstream_st* cudaStream_t;
+
+void gelu_forward(int version, float* d_out, const float* d_inp, int N, cudaStream_t stream);
+
+void residual_forward(int version, float* d_out, const float* d_a, const float* d_b, int N,
+                      cudaStream_t stream);
+
+void layernorm_forward(int version, float* d_out, const float* d_inp,
+                        const float* d_weight, const float* d_bias,
+                        int rows, int C, float eps, cudaStream_t stream);
+
+void softmax_forward(int version, float* d_out, const float* d_inp, int rows, int C,
+                     cudaStream_t stream);
+
+void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
+                        const float* d_v, int B, int T, int NH, int HS, cudaStream_t stream);
+
 #endif //COMPAR2627_TRANSFORMER_CUDA_H

@@ -9,11 +9,25 @@
 // project.h. Once you've implemented and validated your optimized kernels
 // individually, swap them in here by changing the version argument.
 //
-// Usage: block_forward [version] [gpu|cpu]
+// Usage: block_forward [version] [gpu|cpu|streams|e2e] [nstreams]
 //   version  kernel version passed to every launcher (default 1)
 //   gpu      (default) time the GPU forward pass, then check its output
 //            against the CPU reference chain (the check is not timed)
 //   cpu      time the CPU reference chain only (the baseline for speedups)
+//
+// Phase 2 (asynchronous operations and CUDA streams):
+//   streams  same timed region as `gpu` (device input -> device output), but
+//            the batch is split into `nstreams` slices (default 4), each one
+//            running the whole block on its own non-blocking CUDA stream, so
+//            kernels of different slices can execute concurrently.
+//   e2e      end-to-end time per forward pass INCLUDING the activation
+//            transfers (input x host->device, output device->host); weights
+//            stay resident on the device. `nstreams` = 0 is the synchronous
+//            baseline (pageable memory + cudaMemcpy + default stream);
+//            `nstreams` >= 1 uses pinned memory + cudaMemcpyAsync with the
+//            batch split into `nstreams` slices, so the transfers of one slice
+//            overlap the computation of the others. Default: 4.
+//   Every GPU mode checks its output against the CPU reference chain.
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +36,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
+#include <cuda_runtime.h>
 #include "project.h"
 #include "reference.h"
 #include "rng.h"
@@ -56,6 +72,13 @@ static float *device_alloc(std::size_t n) {
     float *d;
     CUDA_CHECK(cudaMalloc(&d, n * sizeof(float)));
     return d;
+}
+
+static void check_cublas(cublasStatus_t status, const char *what) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        std::cerr << "cuBLAS error in " << what << ": status " << static_cast<int>(status) << std::endl;
+        std::exit(1);
+    }
 }
 
 static float *host_alloc(std::size_t n) {
@@ -172,12 +195,98 @@ static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, con
     residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
-// Copies the inputs to the device, times the GPU forward pass and copies
-// the result back into `out` (ROWS*C floats). The timed region is the
-// forward pass only (device input -> device output): allocation, the
-// host<->device transfers and the warm-up pass are excluded.
-static void run_gpu(int version, const Params &h, float *out) {
-    Params d{
+// ----------------------------------------------------------------------
+// Phase 2: batch-sliced forward pass on CUDA streams
+// ----------------------------------------------------------------------
+
+// One forward pass over the sequences [b0, b0 + nb) of the batch, enqueued on
+// `stream`. `cublas` must already be bound to that same stream
+// (cublasSetStream), otherwise the GEMMs would run on the default stream.
+//
+// Every op of the block is either row-wise (layernorm, linear layers, GELU,
+// residual) or works within one sequence (attention), so a contiguous range of
+// sequences is a fully independent slice of the computation: it reads and
+// writes only rows [b0*T, (b0+nb)*T) of every buffer. Slices on different
+// streams therefore need no synchronization between them.
+static void gpu_forward_range(int version, cublasHandle_t cublas, cudaStream_t stream,
+                              const Params &d, const GpuBuffers &b, int b0, int nb) {
+    const int rows = nb * T;
+    const std::size_t r0 = static_cast<std::size_t>(b0) * T;  // first row of the slice
+    const std::size_t oC = r0 * C, o3C = r0 * 3 * C, oF = r0 * FFN;
+
+    layernorm_forward(version, b.ln1_out + oC, d.x + oC, d.ln1_w, d.ln1_b, rows, C, EPS, stream);
+    linear_forward_cublas(cublas, b.qkv + o3C, b.ln1_out + oC, d.qkv_w, rows, C, 3 * C);
+
+    // QKV split, now stream-ordered and asynchronous w.r.t. the host.
+    CUDA_CHECK(cudaMemcpy2DAsync(b.q + oC, C * sizeof(float), b.qkv + o3C + 0 * C, 3 * C * sizeof(float),
+                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpy2DAsync(b.k + oC, C * sizeof(float), b.qkv + o3C + 1 * C, 3 * C * sizeof(float),
+                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpy2DAsync(b.v + oC, C * sizeof(float), b.qkv + o3C + 2 * C, 3 * C * sizeof(float),
+                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+
+    attention_forward(version, b.attn_out + oC, b.q + oC, b.k + oC, b.v + oC, nb, T, NH, HS, stream);
+    linear_forward_cublas(cublas, b.attn_proj_out + oC, b.attn_out + oC, d.attn_proj_w, rows, C, C);
+    residual_forward(version, b.resid1 + oC, d.x + oC, b.attn_proj_out + oC, rows * C, stream);
+    layernorm_forward(version, b.ln2_out + oC, b.resid1 + oC, d.ln2_w, d.ln2_b, rows, C, EPS, stream);
+    linear_forward_cublas(cublas, b.ffn1_out + oF, b.ln2_out + oC, d.ffn1_w, rows, C, FFN);
+    gelu_forward(version, b.gelu_out + oF, b.ffn1_out + oF, rows * FFN, stream);
+    linear_forward_cublas(cublas, b.ffn2_out + oC, b.gelu_out + oF, d.ffn2_w, rows, FFN, C);
+    residual_forward(version, b.resid2 + oC, b.resid1 + oC, b.ffn2_out + oC, rows * C, stream);
+}
+
+// A set of CUDA streams, each owning one slice of the batch.
+namespace {
+struct StreamSet {
+    std::vector<cudaStream_t> streams;
+    std::vector<cublasHandle_t> cublas;  // one cuBLAS handle per stream
+    std::vector<cudaEvent_t> done;       // join events (end of each stream's work)
+    std::vector<int> b0, nb;             // batch slice [b0, b0 + nb) of each stream
+};
+}
+
+// Creates `n` streams and splits the B sequences among them as evenly as
+// possible. The streams are created non-blocking so that they never
+// synchronize implicitly with the legacy default stream (Lecture 10, slide 8).
+static StreamSet make_stream_set(int n) {
+    StreamSet s;
+    for (int i = 0; i < n; i++) {
+        const int lo = B * i / n, hi = B * (i + 1) / n;
+        cudaStream_t stream;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        cublasHandle_t handle;
+        check_cublas(cublasCreate(&handle), "cublasCreate");
+        check_cublas(cublasSetStream(handle, stream), "cublasSetStream");
+        cudaEvent_t ev;
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        s.streams.push_back(stream);
+        s.cublas.push_back(handle);
+        s.done.push_back(ev);
+        s.b0.push_back(lo);
+        s.nb.push_back(hi - lo);
+    }
+    return s;
+}
+
+static void free_stream_set(const StreamSet &s) {
+    for (std::size_t i = 0; i < s.streams.size(); i++) {
+        check_cublas(cublasDestroy(s.cublas[i]), "cublasDestroy");
+        CUDA_CHECK(cudaEventDestroy(s.done[i]));
+        CUDA_CHECK(cudaStreamDestroy(s.streams[i]));
+    }
+}
+
+// Enqueues one forward pass of the whole batch: slice i on stream i. The host
+// only enqueues work here (every call is asynchronous), so it immediately
+// moves on to the next slice while the GPU executes the previous ones.
+static void enqueue_forward_streams(int version, const StreamSet &s, const Params &d, const GpuBuffers &b) {
+    for (std::size_t i = 0; i < s.streams.size(); i++)
+        gpu_forward_range(version, s.cublas[i], s.streams[i], d, b, s.b0[i], s.nb[i]);
+}
+
+// Uploads input + weights to the device.
+static Params upload_params(const Params &h) {
+    return Params{
         to_device(h.x, static_cast<std::size_t>(ROWS) * C),
         to_device(h.ln1_w, C),
         to_device(h.ln1_b, C),
@@ -188,6 +297,22 @@ static void run_gpu(int version, const Params &h, float *out) {
         to_device(h.ffn1_w, static_cast<std::size_t>(FFN) * C),
         to_device(h.ffn2_w, C * FFN)
     };
+}
+
+static void free_device_params(const Params &d) {
+    float *params[] = {
+        d.x, d.ln1_w, d.ln1_b, d.qkv_w, d.attn_proj_w,
+        d.ln2_w, d.ln2_b, d.ffn1_w, d.ffn2_w
+    };
+    for (float *p: params) CUDA_CHECK(cudaFree(p));
+}
+
+// Copies the inputs to the device, times the GPU forward pass and copies
+// the result back into `out` (ROWS*C floats). The timed region is the
+// forward pass only (device input -> device output): allocation, the
+// host<->device transfers and the warm-up pass are excluded.
+static void run_gpu(int version, const Params &h, float *out) {
+    Params d = upload_params(h);
     GpuBuffers b = make_gpu_buffers();
 
     cublasHandle_t cublas;
@@ -214,11 +339,130 @@ static void run_gpu(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventDestroy(stop));
     cublasDestroy(cublas);
     free_gpu_buffers(b);
-    float *params[] = {
-        d.x, d.ln1_w, d.ln1_b, d.qkv_w, d.attn_proj_w,
-        d.ln2_w, d.ln2_b, d.ffn1_w, d.ffn2_w
-    };
-    for (float *p: params) CUDA_CHECK(cudaFree(p));
+    free_device_params(d);
+}
+
+// Same timed region as run_gpu (device input -> device output, transfers
+// excluded), but each forward pass is split over `nstreams` streams.
+// Timing uses a fork/join pattern with events: every stream waits for `start`
+// (recorded on stream 0) before its first operation, and stream 0 waits for the
+// `done` event of every other stream before recording `stop`, so the elapsed
+// time between the two events covers the work of all streams.
+static void run_gpu_streams(int version, int nstreams, const Params &h, float *out) {
+    Params d = upload_params(h);
+    GpuBuffers b = make_gpu_buffers();
+    StreamSet s = make_stream_set(nstreams);
+
+    // Warm-up (untimed): absorbs cuBLAS initialization of every handle.
+    enqueue_forward_streams(version, s, d, b);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+
+    CUDA_CHECK(cudaEventRecord(start, s.streams[0]));                      // fork
+    for (int i = 1; i < nstreams; i++) CUDA_CHECK(cudaStreamWaitEvent(s.streams[i], start, 0));
+
+    for (int r = 0; r < GPU_REPS; r++) enqueue_forward_streams(version, s, d, b);
+
+    for (int i = 1; i < nstreams; i++) {                                    // join
+        CUDA_CHECK(cudaEventRecord(s.done[i], s.streams[i]));
+        CUDA_CHECK(cudaStreamWaitEvent(s.streams[0], s.done[i], 0));
+    }
+    CUDA_CHECK(cudaEventRecord(stop, s.streams[0]));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+
+    float ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    printf("GPU streams (version %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
+           version, nstreams, ms / GPU_REPS, GPU_REPS);
+
+    CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
+
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+    free_stream_set(s);
+    free_gpu_buffers(b);
+    free_device_params(d);
+}
+
+// End-to-end time of one inference call, INCLUDING moving the activations:
+// input x host->device before the forward pass and output device->host after.
+// The weights are uploaded once beforehand and stay resident on the device
+// (as in a real inference server), so they are not part of the timed region.
+// Measured with the host clock, since this is the latency the caller sees.
+//
+//   nstreams == 0  synchronous baseline: pageable host memory, cudaMemcpy and
+//                  the whole batch on the default stream. Transfers and compute
+//                  are fully serialized and the host blocks on every copy.
+//   nstreams >= 1  pinned host memory (cudaMallocHost) + cudaMemcpyAsync
+//                  (Lecture 10: asynchronous transfers require page-locked
+//                  memory). The batch is split into `nstreams` slices and each
+//                  slice's H2D -> forward -> D2H is enqueued on its own stream
+//                  (Lecture 10, slide 26), so the copies of one slice overlap
+//                  with the computation of the others. nstreams == 1 isolates
+//                  the effect of pinned memory without any overlap.
+static void run_e2e(int version, int nstreams, const Params &h, float *out) {
+    Params d = upload_params(h);
+    GpuBuffers b = make_gpu_buffers();
+    const std::size_t n_act = static_cast<std::size_t>(ROWS) * C;  // floats in x and in the output
+
+    if (nstreams == 0) {
+        cublasHandle_t cublas;
+        check_cublas(cublasCreate(&cublas), "cublasCreate");
+        auto one_pass = [&]() {
+            CUDA_CHECK(cudaMemcpy(d.x, h.x, n_act * sizeof(float), cudaMemcpyHostToDevice));
+            gpu_forward(version, cublas, d, b);
+            CUDA_CHECK(cudaMemcpy(out, b.resid2, n_act * sizeof(float), cudaMemcpyDeviceToHost));
+        };
+        one_pass();  // warm-up (untimed)
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < GPU_REPS; r++) one_pass();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        printf("GPU end-to-end (version %d, synchronous, pageable memory): %.4f ms/forward pass (avg over %d)\n",
+               version, ms / GPU_REPS, GPU_REPS);
+        check_cublas(cublasDestroy(cublas), "cublasDestroy");
+    }
+    else {
+        float *h_x, *h_out;  // page-locked host buffers (allocation is synchronous: done before timing)
+        CUDA_CHECK(cudaMallocHost(&h_x, n_act * sizeof(float)));
+        CUDA_CHECK(cudaMallocHost(&h_out, n_act * sizeof(float)));
+        std::copy_n(h.x, n_act, h_x);
+        StreamSet s = make_stream_set(nstreams);
+
+        auto one_pass = [&]() {
+            for (int i = 0; i < nstreams; i++) {
+                const std::size_t off = static_cast<std::size_t>(s.b0[i]) * T * C;
+                const std::size_t bytes = static_cast<std::size_t>(s.nb[i]) * T * C * sizeof(float);
+                CUDA_CHECK(cudaMemcpyAsync(d.x + off, h_x + off, bytes, cudaMemcpyHostToDevice, s.streams[i]));
+                gpu_forward_range(version, s.cublas[i], s.streams[i], d, b, s.b0[i], s.nb[i]);
+                CUDA_CHECK(cudaMemcpyAsync(h_out + off, b.resid2 + off, bytes, cudaMemcpyDeviceToHost, s.streams[i]));
+            }
+        };
+        one_pass();  // warm-up (untimed)
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < GPU_REPS; r++) one_pass();
+        CUDA_CHECK(cudaDeviceSynchronize());  // waits for every stream, including non-blocking ones
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        printf("GPU end-to-end (version %d, pinned memory, %d stream%s): %.4f ms/forward pass (avg over %d)\n",
+               version, nstreams, nstreams == 1 ? "" : "s", ms / GPU_REPS, GPU_REPS);
+
+        std::copy_n(h_out, n_act, out);
+        free_stream_set(s);
+        CUDA_CHECK(cudaFreeHost(h_x));
+        CUDA_CHECK(cudaFreeHost(h_out));
+    }
+
+    free_gpu_buffers(b);
+    free_device_params(d);
 }
 
 // ----------------------------------------------------------------------
@@ -264,16 +508,29 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [version] [gpu|cpu]" << std::endl;
+    std::cerr << "Usage: " << prog << " [version] [gpu|cpu|streams|e2e] [nstreams]" << std::endl;
     std::exit(1);
 }
 
 int main(int argc, char **argv) {
-    if (argc > 3) usage(argv[0]);
+    if (argc > 4) usage(argv[0]);
     const int version = (argc > 1) ? std::stoi(argv[1]) : 1;
     std::string device = (argc > 2) ? argv[2] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
-    if (device != "gpu" && device != "cpu") usage(argv[0]);
+    if (device != "gpu" && device != "cpu" && device != "streams" && device != "e2e") usage(argv[0]);
+
+    // Number of streams (Phase 2 modes only). Each stream needs at least one
+    // sequence, so there can be at most B of them.
+    int nstreams = 4;
+    if (argc > 3) {
+        if (device != "streams" && device != "e2e") usage(argv[0]);
+        nstreams = std::stoi(argv[3]);
+    }
+    const int min_streams = (device == "e2e") ? 0 : 1;
+    if (nstreams < min_streams || nstreams > B) {
+        std::cerr << "nstreams must be between " << min_streams << " and B = " << B << std::endl;
+        std::exit(1);
+    }
 
     // Keep the pipeline inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
@@ -290,7 +547,9 @@ int main(int argc, char **argv) {
     }
     else {
         float *gpu_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
-        run_gpu(version, h, gpu_out);
+        if (device == "streams") run_gpu_streams(version, nstreams, h, gpu_out);
+        else if (device == "e2e") run_e2e(version, nstreams, h, gpu_out);
+        else run_gpu(version, h, gpu_out);
 
         // Correctness check against the CPU reference (untimed).
         // Looser tolerance than the per-kernel tests (1e-3/1e-4): floating-point
