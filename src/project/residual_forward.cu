@@ -19,7 +19,7 @@ __global__ static void residual_forward_kernel(float* out, const float* a, const
 // Launcher: enqueues the selected kernel version on `stream` (Phase 2).
 void residual_forward(const int version, float* d_out, const float* d_a, const float* d_b, const int N,
                       cudaStream_t stream) {
-    constexpr int block = 256; // TODO: test with other values
+    constexpr int block = 128; // TODO: test with other values
     const int grid = (N + block - 1) / block;
 
     switch (version) {
