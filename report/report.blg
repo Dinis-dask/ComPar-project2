@@ -1,0 +1,63 @@
+This is BibTeX, Version 0.99e
+Capacity: max_strings=200000, hash_size=200000, hash_prime=170003
+The top-level auxiliary file: report.aux
+Reallocating 'name_of_file' (item size: 1) to 4 items.
+The style file: acm.bst
+Reallocating 'name_of_file' (item size: 1) to 5 items.
+Reallocating 'singl_function' (item size: 4) to 100 items.
+Reallocating 'singl_function' (item size: 4) to 100 items.
+Reallocating 'wiz_functions' (item size: 4) to 6000 items.
+Database file #1: refs.bib
+Reallocating 'singl_function' (item size: 4) to 100 items.
+Reallocating 'glb_str_end' (item size: 4) to 20 items.
+Reallocating 'glb_str_ptr' (item size: 4) to 20 items.
+Reallocating 'global_strs' (item size: 1) to 4000000 items.
+Reallocating 'singl_function' (item size: 4) to 100 items.
+Warning--empty publisher in dao2022flashattention
+Warning--empty address in dao2022flashattention
+Warning--no number and no volume in milakov2018online
+Warning--page numbers missing in both pages and numpages fields in milakov2018online
+Warning--no number and no volume in radford2019gpt2
+Warning--page numbers missing in both pages and numpages fields in radford2019gpt2
+You've used 6 entries,
+            5981 wiz_defined-function locations,
+            1504 strings with 18924 characters,
+and the built_in function-call counts, 5941 in all, are:
+= -- 753
+> -- 198
+< -- 0
++ -- 65
+- -- 75
+* -- 390
+:= -- 611
+add.period$ -- 31
+call.type$ -- 6
+change.case$ -- 41
+chr.to.int$ -- 6
+cite$ -- 12
+duplicate$ -- 504
+empty$ -- 358
+format.name$ -- 91
+if$ -- 1399
+int.to.chr$ -- 2
+int.to.str$ -- 1
+missing$ -- 13
+newline$ -- 89
+num.names$ -- 42
+pop$ -- 196
+preamble$ -- 1
+purify$ -- 89
+quote$ -- 0
+skip$ -- 193
+stack$ -- 0
+substring$ -- 389
+swap$ -- 39
+text.length$ -- 0
+text.prefix$ -- 0
+top$ -- 0
+type$ -- 152
+warning$ -- 6
+while$ -- 37
+width$ -- 0
+write$ -- 152
+(There were 6 warnings)

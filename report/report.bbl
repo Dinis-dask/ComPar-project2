@@ -1,0 +1,106 @@
+%%% -*-BibTeX-*-
+%%% Do NOT edit. File created by BibTeX with style
+%%% ACM-Reference-Format-Journals [18-Jan-2012].
+
+\begin{thebibliography}{6}
+
+%%% ====================================================================
+%%% NOTE TO THE USER: you can override these defaults by providing
+%%% customized versions of any of these macros before the \bibliography
+%%% command.  Each of them MUST provide its own final punctuation,
+%%% except for \shownote{}, \showDOI{}, and \showURL{}.  The latter two
+%%% do not use final punctuation, in order to avoid confusing it with
+%%% the Web address.
+%%%
+%%% To suppress output of a particular field, define its macro to expand
+%%% to an empty string, or better, \unskip, like this:
+%%%
+%%% \newcommand{\showDOI}[1]{\unskip}   % LaTeX syntax
+%%%
+%%% \def \showDOI #1{\unskip}           % plain TeX syntax
+%%%
+%%% ====================================================================
+
+\ifx \showCODEN    \undefined \def \showCODEN     #1{\unskip}     \fi
+\ifx \showDOI      \undefined \def \showDOI       #1{#1}\fi
+\ifx \showISBNx    \undefined \def \showISBNx     #1{\unskip}     \fi
+\ifx \showISBNxiii \undefined \def \showISBNxiii  #1{\unskip}     \fi
+\ifx \showISSN     \undefined \def \showISSN      #1{\unskip}     \fi
+\ifx \showLCCN     \undefined \def \showLCCN      #1{\unskip}     \fi
+\ifx \shownote     \undefined \def \shownote      #1{#1}          \fi
+\ifx \showarticletitle \undefined \def \showarticletitle #1{#1}   \fi
+\ifx \showURL      \undefined \def \showURL       {\relax}        \fi
+% The following commands are used for tagged output and should be
+% invisible to TeX
+\providecommand\bibfield[2]{#2}
+\providecommand\bibinfo[2]{#2}
+\providecommand\natexlab[1]{#1}
+\providecommand\showeprint[2][]{arXiv:#2}
+
+\bibitem[Dao et~al\mbox{.}(2022)]%
+        {dao2022flashattention}
+\bibfield{author}{\bibinfo{person}{Tri Dao}, \bibinfo{person}{Daniel~Y. Fu},
+  \bibinfo{person}{Stefano Ermon}, \bibinfo{person}{Atri Rudra}, {and}
+  \bibinfo{person}{Christopher R{\'e}}.} \bibinfo{year}{2022}\natexlab{}.
+\newblock \showarticletitle{{FlashAttention}: Fast and Memory-Efficient Exact
+  Attention with {IO}-Awareness}. In \bibinfo{booktitle}{\emph{Advances in
+  Neural Information Processing Systems (NeurIPS)}}, Vol.~\bibinfo{volume}{35}.
+  \bibinfo{pages}{16344--16359}.
+\newblock
+
+
+\bibitem[Lin and Grover(2018)]%
+        {nvidia2018warp}
+\bibfield{author}{\bibinfo{person}{Yuan Lin} {and} \bibinfo{person}{Vinod
+  Grover}.} \bibinfo{year}{2018}\natexlab{}.
+\newblock \bibinfo{title}{Using {CUDA} Warp-Level Primitives}.
+\newblock \bibinfo{howpublished}{NVIDIA Technical Blog}.
+\newblock
+\newblock
+\shownote{\url{https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/}}.
+
+
+\bibitem[Milakov and Gimelshein(2018)]%
+        {milakov2018online}
+\bibfield{author}{\bibinfo{person}{Maxim Milakov} {and}
+  \bibinfo{person}{Natalia Gimelshein}.} \bibinfo{year}{2018}\natexlab{}.
+\newblock \showarticletitle{Online Normalizer Calculation for Softmax}.
+\newblock \bibinfo{journal}{\emph{arXiv preprint arXiv:1805.02867}}
+  (\bibinfo{year}{2018}).
+\newblock
+
+
+\bibitem[{NVIDIA Corporation}(2025)]%
+        {nvidia2025bestpractices}
+\bibfield{author}{\bibinfo{person}{{NVIDIA Corporation}}.}
+  \bibinfo{year}{2025}\natexlab{}.
+\newblock \bibinfo{booktitle}{\emph{{CUDA} {C++} Best Practices Guide}}.
+\newblock NVIDIA Developer Documentation.
+\newblock
+
+
+\bibitem[Paulino(2026)]%
+        {compar2026lectures}
+\bibfield{author}{\bibinfo{person}{Herv{\'e} Paulino}.}
+  \bibinfo{year}{2026}\natexlab{}.
+\newblock \bibinfo{title}{Computa\c{c}{\~a}o Paralela (26/27) --- Lectures
+  10--12: {GPU} Architecture, Warp Primitives, and {CUDA} Streams}.
+\newblock \bibinfo{howpublished}{NOVA School of Science and Technology (FCT
+  NOVA) Course Material}.
+\newblock
+
+
+\bibitem[Radford et~al\mbox{.}(2019)]%
+        {radford2019gpt2}
+\bibfield{author}{\bibinfo{person}{Alec Radford}, \bibinfo{person}{Jeffrey Wu},
+  \bibinfo{person}{Rewon Child}, \bibinfo{person}{David Luan},
+  \bibinfo{person}{Dario Amodei}, {and} \bibinfo{person}{Ilya Sutskever}.}
+  \bibinfo{year}{2019}\natexlab{}.
+\newblock \showarticletitle{Language Models are Unsupervised Multitask
+  Learners}.
+\newblock \bibinfo{journal}{\emph{OpenAI Technical Report}}
+  (\bibinfo{year}{2019}).
+\newblock
+
+
+\end{thebibliography}

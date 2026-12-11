@@ -7,8 +7,8 @@
 ## 0. Core Storyline & Page Budget
 
 ### Unifying Performance Engineering Narrative
-1. **Double Amdahl's Law Bottleneck Inversion:** On the single-threaded CPU (`268.04 ms`), the 4 naive GEMMs take ~93% of runtime. Porting to GPU + cuBLAS (**Preset 1**, `1.118 ms`, **239.7x**) flips the bottleneck so the 6 naive custom CUDA kernels consume **90.1%** of GPU compute time (**Attention v1 alone: 80.3%**). After Phase 3 kernel optimizations (**Preset 7**, `0.220 ms`, **1,219.5x vs CPU**), the 6 custom kernels shrink **14.25x** (`1525.3 -> 107.1 us`) and the bottleneck flips *back* to the 4 provided FP32 cuBLAS GEMMs (**61.0%**), with Attention v3 at **27.1%** and the remaining 5 custom kernels at just **11.9%** combined.
-2. **Profiling-Driven Decisions (Positive *and* Negative Results):** Every optimization is evaluated against both locked-clock Nsight Compute counters and live CUDA-event timings. Negative/flat results — block-size sweeps, Attention v2 (KV tiling alone: **-21% slower**), Softmax v3 (online normalizer: **flat**), Residual v2 (`float4`: **flat** wall-clock), and multi-stream batch slicing (`streams N > 1`: **up to 3.1x slower**) — are diagnosed quantitatively rather than hidden, while the true pipeline levers — **Attention v3 (`18.4x`)**, **LayerNorm v2 (`11.4x`)**, **zero-copy `qkv_direct` (`1.07x`)**, **CUDA Graph `graph 1` (`1.08x`, `0.2035 ms`, `1,317x vs CPU`)**, and **pinned async transfers `e2e 1` (`1.44x` E2E)** — are isolated cleanly.
+1. **Double Amdahl's Law Bottleneck Inversion:** On the single-threaded CPU (`268.04 ms`), the 4 naive GEMMs take ~93% of runtime. Porting to GPU + cuBLAS (**Preset 1**, `1.118 ms`, **239.7x**) flips the bottleneck so the 6 naive custom CUDA kernels consume **88.2%** of warm-L2 GPU compute time (**Attention v1 alone: 77.5%**, Nsight Systems). After Phase 3 kernel optimizations (**Preset 7**, `0.220 ms`, **1,220x vs CPU**), the 6 custom kernels shrink **14.03x** (`951.1 → 67.8 us`) and the bottleneck flips *back* to the 4 provided FP32 cuBLAS GEMMs (**65.0%**), with Attention v3 at **29.6%** and the remaining 5 custom kernels at just **5.4%** (`10.4 us`) combined.
+2. **Profiling-Driven Decisions with Zero-Overlap Tooling:** Nsight Compute (`ncu`) owns **per-kernel hardware microarchitecture** (occupancy, SM/L1/L2/DRAM %, registers, spills), Nsight Systems (`nsys`) owns **system-wide warm-L2 timelines** (pipeline stage shares, `cudaMemcpy2D` D2D cost, stream concurrency, cuBLAS split-K behavior, PCIe copy-engine bandwidth, and inter-kernel dispatch gaps), and unprofiled live timings provide clean wall-clock speedups. Negative/flat results — block-size sweeps, Attention v2 (KV tiling alone: **-21% slower**), Softmax v3 (online normalizer: **flat**), Residual v2 (`float4`: **flat** wall-clock), and multi-stream batch slicing (`streams N > 1`: **up to 3.12x slower**, proven by `nsys` to trigger 52-kernel cuBLAS split-K inflation + `1.01x` host-starved concurrency) — are diagnosed quantitatively rather than hidden, while the true pipeline levers — **Attention v3 (`18.4x` NCU / `14.6x` warm-L2)**, **LayerNorm v2 (`11.4x` NCU / `25.0x` warm-L2)**, **zero-copy `qkv_direct` (`1.073x`, `14.1 → 1.9 us` QKV gap)**, **CUDA Graph `graph 1` (`1.080x`, `0.2035 ms`, `1,317x vs CPU`, `0.16 us` gaps, `96%` active)**, and **pinned async transfers `e2e 1` (`1.44x` E2E, `36–38 GB/s` DMA)** — are isolated cleanly.
 
 ### 4 + 1 Page Allocation Map
 
@@ -17,7 +17,7 @@
 | **Page 1** | Title + Abstract; **Sec 1.** Setup, Workload & Methodology; **Sec 2.** Phase 1 Baseline & Bottleneck Diagnosis | 1.0 p | Inline setup summary; **Table 1** (3-way Master Kernel Table starts top of P2 or bottom of P1) |
 | **Page 2** | **Sec 3.** Phase 3 Kernel Optimizations (LayerNorm/Softmax v2–v3, Attention v2–v3, GELU/Residual v2) | 1.0 p | **Table 1** (Master 3-Way Kernel Comparison); **Fig. 1** (Per-Kernel Speedup & SM/DRAM/Occ Shift) |
 | **Page 3** | **Sec 4.** Phase 2 Asynchronous Execution, Streams & CUDA Graphs; start **Sec 5.** Pipeline Integration | 1.0 p | **Table 2** (Phase 2 `block_forward` Scaling); **Fig. 2** (`streams N` vs `graph N` vs `e2e N` on Preset 7) |
-| **Page 4** | **Sec 5.** End-to-End Preset Ladder & Bottleneck Inversion; **Sec 6.** Conclusions & Future Work | 1.0 p | **Table 3** (Incremental Preset 1→7 + `graph 1` Ladder); **Fig. 3** (Stacked NCU Stage Breakdown P1 vs P7) |
+| **Page 4** | **Sec 5.** End-to-End Preset Ladder & Bottleneck Inversion; **Sec 6.** Conclusions & Future Work | 1.0 p | **Table 3** (Incremental Preset 1→7 + `graph 1` Ladder); **Fig. 3** (Warm-L2 `nsys` Breakdown + Live Ladder) |
 | **Page 5** | *(Uncounted)* Bibliography, Acknowledgements, Individual Contributions, Comments | ≤ 1.0 p | 4–5 references + contribution split |
 
 ---
@@ -30,9 +30,10 @@
 - **Hardware & Toolchain:**
   - **GPU:** NVIDIA GeForce RTX 5070 (Blackwell GB205, `sm_120`), 48 SMs (6,144 CUDA cores), 48 max warps / 1,536 threads / 65,536 regs / 128 KB unified L1+smem per SM, 48 MB L2, 12 GB GDDR7 (672 GB/s peak).
   - **CPU Baseline:** AMD Ryzen 9 9900X (single-threaded C++, MSVC 19.52 Release `/O2`). CUDA 13.5, Windows 11 (WDDM).
-- **Dual Measurement Methodology (crucial to state upfront!):**
-  1. **Nsight Compute (`ncu`):** Locked clocks (~2.32 GHz), cold L2 (flushed between replays), serialized launches, compute kernels only — isolates hardware counters (`Occ`, `SM%`, `L1/TEX%`, `L2%`, `DRAM%`). Medians are used where WDDM/profiler outlier launches occur.
-  2. **Live CUDA-Event / Host-Clock (`*_test.exe`, `block_forward.exe`):** Unlocked boost clocks, warm 48 MB L2 (matching consecutive pipeline stages), median of 5 warmed runs — captures `cudaMemcpy2D`, WDDM launch overhead, stream concurrency, CUDA Graphs, and PCIe transfers (`e2e`). *Explain briefly:* live wall-clock times can beat NCU kernel sums because unlocked boost clocks + warm L2 hits reduce execution time below cold-L2 locked-clock NCU replays.
+- **Three-Regime Non-Overlapping Measurement Methodology (crucial to state upfront!):**
+  1. **Nsight Compute (`ncu`) — Per-Kernel Hardware Microarchitecture (Phase 1 & 3):** Locked clocks (~2.32 GHz), cold L2 (flushed between replays), serialized launches — isolates hardware counters (`Occ`, `SM%`, `L1/TEX%`, `L2%`, `DRAM%`, registers, spills). Medians handle rare WDDM outliers.
+  2. **Nsight Systems (`nsys`, `--trace=cuda,cublas`, `--cuda-graph-trace=node`) — System-Wide Timeline (Phase 2 & Final Pipeline):** Unlocked boost clocks, warm 48 MB L2 — measures warm-L2 stage durations, `cudaMemcpy2D` D2D cost, inter-kernel idle gaps, stream concurrency, cuBLAS split-K launches, host API submission overhead, and PCIe copy-engine H2D/D2H bandwidth.
+  3. **Live Unprofiled CUDA-Event / Host-Clock (`*_test.exe`, `block_forward.exe`):** Zero-CUPTI-overhead wall-clock timings (median of 5 warmed runs) for canonical speedups across all 7 presets and `N`-stream sweeps.
 - **Correctness Validation (1 concise sentence):** All `26/26` GoogleTest unit tests (including 4-stream and non-multiple-of-4 tail cases) and all 7 `block_forward` presets (`gpu`/`streams`/`e2e`/`graph`) pass against the CPU oracle (`max abs diff <= 1.43e-06` per kernel, `<= 9.06e-06` end-to-end vs `tol = 2e-2`).
 
 ---
@@ -98,10 +99,10 @@
 
 *\*Preset 1 multi-stream graphs regress due to captured `cudaMemcpy2DAsync` D2D nodes absent in Preset 7.*
 
-### Key Takeaways to Emphasize
-1. **Why Batch Slicing Over Streams (`N > 1`) Fails for Compute:** Isolated NCU slice profiles show latency-bound v1 slices take ~1x full duration (`72.6 vs 70.0 us` LN, `1320 vs 1359 us` Attn) while bandwidth-bound slices lose DRAM efficiency (`60.7% -> 38.0%` GELU). Live 4-stream tests prove real concurrency (v1 LN/Attn stay ~1x, not 4x), but hit a **~20 us WDDM launch-overhead floor** on all <10 us kernels (`2.3x–2.7x` slower). In `block_forward`, slicing multiplies launches `10 → 10N` and shrinks GEMM rows (`1024 → 128`), slowing Preset 7 up to **3.12x** at `N = 8`. *(Nuanced exception: standalone Attention v3 speeds up `60.7 -> 46.9 us` (**1.29x**) across 4 streams by overlapping its 32-block wave-3 tail across 20 reps, though this disappears in the full block.)*
-2. **Pinned Memory (`e2e 1`) Cuts Transfer Overhead in Half (`1.44x` E2E on Preset 7):** After Phase 3 shrinks compute to `0.22 ms`, pageable 2 MB transfers (`~0.27 ms`) become **55% of E2E latency**. Pinned memory (`cudaMallocHost` + `cudaMemcpyAsync`) removes the driver staging copy, saving **`~151 us`** (`0.4939 -> 0.3430 ms`, **4.04x** over Preset 1 `e2e 0`). At only 1 MB/direction (~60 us each), `N >= 2` adds more launch overhead than overlap recovers.
-3. **CUDA Graphs (`graph 1`) Eliminate Dispatch Overhead (`1.08x` on Preset 7 → `0.2035 ms`):** Capturing the 10-kernel DAG reclaims **`16.3 us`** (`~1.6 us/kernel`) of WDDM launch overhead — negligible on slow Preset 1 (<1.5%) but impactful once kernels are optimized. Comparing `graph 8` (`0.257 ms`) vs `streams 8` (`0.686 ms`) isolates dispatch overhead directly (**2.67x** faster replay).
+### Key Takeaways to Emphasize (Directly Proven by Nsight Systems)
+1. **Why Multi-Stream Compute Slicing (`streams N > 1`) Fails:** Live 4-stream standalone tests prove concurrency (v1 LN/Attn stay ~1x) but hit a **~20 us WDDM launch floor** on all <10 us kernels (`2.3x–2.7x` slower; lone exception: standalone Attention v3 `60.7 → 46.9 us`, `1.29x` via 32-block wave-3 tail overlap). Inside `block_forward`, **Nsight Systems (`streams 4` vs `graph 4`)** reveals two compounding penalties: (i) shrinking GEMM rows (`1024 → 256`) forces cuBLAS onto CUTLASS split-K + 12 extra `splitKreduce_kernel` launches, inflating launches **10 → 52/pass** (`5.2x`) and total GPU kernel work **1.79x** (`194.2 → 347.7 us/pass`); (ii) submitting 72 API calls/pass (`613.3 us/pass` host span) starves the GPU (`43.3%` idle), collapsing kernel concurrency to **`1.01x`**. Capturing the same 52-kernel DAG in `graph 4` removes host starvation and unlocks **`2.64x` true hardware concurrency** (`86.9%` GPU active), yet `graph 1` still wins due to split-K work inflation and 4-slice SM/cache contention (`Attention v3`: `23.4 → 37.0 us/slice`).
+2. **Pinned Memory (`e2e 1`) Halves Transfer Overhead (`1.44x` E2E on Preset 7):** Nsight Systems shows pageable `e2e 0` achieves `34.0 / 34.9 us` (`30.8 / 30.0 GB/s`) on the copy engine, **but** synchronous `cudaMemcpy` blocks the host for **`397.7 us/pass`**, creating a **`308.4 us` inter-pass GPU idle gap** (`51.4%` active). Pinned `cudaMallocHost` + `cudaMemcpyAsync` (`e2e 1`) lifts DMA bandwidth ~20% (`28.9 / 27.8 us` at **`36.3 / 37.8 GB/s`**) and cuts host copy API time to **`20.2 us/pass`**, more than halving the idle gap (`140.6 us`, `65.9%` active) and saving **`~151 us`** live (`0.4939 → 0.3430 ms`, **4.04x** vs P1 `e2e 0`). In `e2e 4`, 4× 256 KB copies yield only **`1.0%` (`0.62 us/pass`) copy-compute overlap** while 52 kernels + 8 copies/pass collapse GPU active time to `24.1%`.
+3. **CUDA Graphs (`graph 1`) Collapse Dispatch Gaps (`1.080x` on Preset 7 → `0.2035 ms`):** Nsight Systems (`--cuda-graph-trace=node`) shows all **7 non-memset inter-kernel gaps collapsing from `1.6–2.9 us` down to `0.16 us`** (12–17x), cutting total within-pass gaps **`23.18 → 8.42 us`** (`-14.8 us`, leaving only two `3.6–3.7 us` cuBLAS split-K `cudaMemsetAsync` gaps), lifting GPU active time **`86.0% → 96.0%`**, and cutting host submission **4.45x** (`192.3 → 43.2 us/pass`, `14 → 1` call). On slow Preset 1 (`1.12 ms`), `~16 us` is noise (<1.5%). Comparing `graph 8` (`0.257 ms`) vs `streams 8` (`0.686 ms`) isolates dispatch overhead directly (**2.67x** faster replay).
 
 ---
 
@@ -109,42 +110,42 @@
 
 ### Table 3 (LaTeX-Ready): Incremental Preset Progression (`block_forward`, CPU = `268.04 ms`)
 
-| Config (Incremental Change) | Live [ms] | Incr. Speedup | Cumul. vs P1 | vs CPU | NCU Sum [us] | Custom / cuBLAS Share (NCU) |
+| Config (Incremental Change) | Live [ms] | Incr. Speedup | Cumul. vs P1 | vs CPU | `nsys` Warm-L2 Span [us] | Custom / cuBLAS Share |
 |---|---:|---:|---:|---:|---:|---|
 | CPU Reference | 268.036 | — | — | 1.0x | — | ~7% / ~93% (naive GEMMs) |
-| **P1:** Baseline (all v1 + 3×`Memcpy2D`) | 1.1182 | 1.000x | 1.00x | 239.7x | 1,693.2 | 90.1% / 9.9% (`1525 / 168 us`) |
-| **P2:** + LayerNorm v2 | 1.0136 | 1.103x | 1.10x | 264.4x | 1,398.6* | 88.0% / 12.0% |
-| **P3:** + Attention v2 (KV tiling only) | 1.2277 | **0.826x** | 0.91x | 218.3x | 1,545.8 | 89.1% / 10.9% |
-| **P4:** + Attention v3 (full opt) | **0.2370** | **4.28x** *(vs P2)* | **4.72x** | **1,131x** | **275.8** | **39.2% / 60.8%** (`108 / 168 us`) |
-| **P5:** + Residual v2 (`float4`) | 0.2367 | 1.001x | 4.72x | 1,132x | 276.6 | 39.4% / 60.6% |
-| **P6:** + GELU v2 (`float4` + ILP) | 0.2358 | 1.004x | 4.74x | 1,137x | 274.3 | 38.9% / 61.1% |
-| **P7:** + `qkv_direct` (no QKV split) | **0.2198** | **1.073x** | **5.09x** | **1,220x** | 274.7** | **39.0% / 61.0%** (`107 / 168 us`) |
-| **P7 + `graph 1`:** + CUDA Graph | **0.2035** | **1.080x** | **5.49x** | **1,317x** | — | Same kernels; `-16.3 us` dispatch |
+| **P1:** Baseline (all v1 + 3×`Memcpy2D`) | 1.1182 | 1.000x | 1.00x | 239.7x | `1,117.0` (`1,079` kern + `35` D2D/gap) | **88.2% / 11.8%** (`nsys`) |
+| **P2:** + LayerNorm v2 | 1.0136 | 1.103x | 1.10x | 264.4x | *(NCU: LN `-129 us`, 11.3x)* | 88.0% / 12.0% (`ncu`) |
+| **P3:** + Attention v2 (KV tiling only) | 1.2277 | **0.826x** | 0.91x | 218.3x | *(NCU: Attn `+147 us`, 5.8% occ)* | 89.1% / 10.9% (`ncu`) |
+| **P4:** + Attention v3 (full opt) | **0.2370** | **4.28x** *(vs P2)* | **4.72x** | **1,131x** | *(NCU: Attn `1343→73 us`, 70% occ)* | 39.2% / 60.8% (`ncu`) |
+| **P5:** + Residual v2 (`float4`) | 0.2367 | 1.001x | 4.72x | 1,132x | *(NCU: `0.89` waves/SM, SM `-3.3x`)* | 39.4% / 60.6% (`ncu`) |
+| **P6:** + GELU v2 (`float4` + ILP) | 0.2358 | 1.004x | 4.74x | 1,137x | `228.6` (`193` kern + `36` D2D/gap) | **34.9% / 65.1%** (`nsys`) |
+| **P7:** + `qkv_direct` (no QKV split) | **0.2198** | **1.073x** | **5.09x** | **1,220x** | **`216.3`** (`194` kern + `23` gap) | **35.0% / 65.0%** (`nsys`) |
+| **P7 + `graph 1`:** + CUDA Graph | **0.2035** | **1.080x** | **5.49x** | **1,317x** | **`201.2`** (`192` kern + **`8.4`** gap) | **34.8% / 65.2%** (`nsys`) |
 
-*(Footnotes: \*P2 NCU includes Attention v1 recompile with `ld` parameter; live column uses the same binary for apples-to-apples `-104.6 us`. \*\*`ncu` excludes `cudaMemcpy2D`, so `qkv_direct`'s `-16.0 us` appears in live timing. End-to-end with PCIe transfers: **P7 `e2e 1` = `0.3430 ms`**, **4.04x** vs P1 `e2e 0`, **781x** vs CPU.)*
+*(Footnotes: Live times are 5-run unprofiled medians from one binary. `nsys` gives warm-L2 pass spans and exact D2D/gap costs for P1, P6, P7, and P7+`graph 1`; P2–P5 show `ncu` kernel attribution without duplicating `nsys` timings. End-to-end with PCIe transfers: **P7 `e2e 1` = `0.3430 ms`**, **4.04x** vs P1 `e2e 0`, **781x** vs CPU.)*
 
 ### Key Pipeline Points
-- **Zero-Copy `qkv_direct` (Preset 7, `-16.0 us`, 3rd largest GPU win):** Reading Q, K, V directly from interleaved `[ROWS, 3*C]` with row stride `ld = 3*C = 768` floats (`3072 B`, 128-byte aligned) removes three `cudaMemcpy2D` calls (6 MB D2D traffic) with **zero kernel penalty** (`73.79 -> 74.43 us` NCU, 100% coalesced 64-float head loads). Even inside a CUDA Graph, P7 beats P6 by `6.9 us`.
-- **Per-Stage NCU Transformation (P1 → P7):** LN1+LN2 (`141.3 -> 12.5 us`, **11.3x**), Attention (`1360.2 -> 74.4 us`, **18.3x**), GELU (`12.8 -> 8.9 us`, **1.43x**), Res1+Res2 (`11.1 -> 11.2 us`, **0.99x**). Total custom kernel time drops **14.25x** (`1525.3 -> 107.1 us`), shifting total NCU time **6.16x** (`1693.2 -> 274.7 us`).
-- **Final Bottleneck Profile:** 4 provided cuBLAS FP32 GEMMs = **61.0%** (`167.6 us`: FFN2 `57.9`, FFN1 `50.2`, QKV `36.3`, Attn-Proj `23.2 us`); Attention v3 = **27.1%** (`74.4 us`); other 5 custom kernels combined = **11.9%** (`32.6 us`).
+- **Zero-Copy `qkv_direct` (Preset 7, `-16.0 us`, 3rd largest GPU win):** Reading Q, K, V directly from interleaved `[ROWS, 3*C]` with 128-byte-aligned stride `ld = 3*C = 768` floats removes three `cudaMemcpy2D` calls. **Nsight Systems** measures their exact cost in P6: `4.89 us` D2D copy (`642.5 GB/s`) **+ `9.24 us` inter-copy gaps** = **`14.13 us`** GPU gap between QKV GEMM and Attention (`35.6 us/pass` host API). P7 collapses that gap **`14.13 → 1.89 us`** (`-12.24 us`) with negligible Attention v3 impact (`57.06 → 57.39 us` warm-L2 `nsys`; identical `70.0%` occ / `74.5%` SM in `ncu`). Even inside a CUDA Graph, P7 beats P6 by `6.9 us`.
+- **Per-Stage Warm-L2 Transformation (`nsys`, P1 → P7):** LN1+LN2 (`106.1 → 4.25 us`, **25.0x**), Attention (`836.0 → 57.4 us`, **14.6x**), GELU (`5.73 → 3.60 us`, **1.59x**), Res1+Res2 (`3.38 → 2.56 us`, **1.32x**). Total custom kernel time drops **14.03x** (`951.1 → 67.8 us`), cutting total warm-L2 kernel time **5.57x** (`1078.8 → 193.6 us`).
+- **Final Warm-L2 Bottleneck Profile (`nsys`):** 4 provided cuBLAS FP32 GEMMs = **65.0%** (`125.8 us`: FFN2 `44.2`, FFN1 `37.9`, QKV `26.8`, Attn-Proj `16.7 us`); Attention v3 = **29.6%** (`57.4 us`) — **94.6% combined**; other 5 custom kernels combined = **5.4%** (`10.4 us`), plus `8.4 us` remaining cuBLAS split-K memset gaps inside `graph 1`.
 
 ---
 
 ## 6. Conclusions & Future Work *(~0.35 page)*
 
-- **Summary:** Systematic profiling-driven optimization accelerated the transformer block **5.49x** over the naive CUDA baseline (`1.118 -> 0.2035 ms`, **1,317x** over CPU) device-only and **4.04x** end-to-end with transfers (`1.386 -> 0.343 ms`, **781x** over CPU), with custom kernel compute sped up **14.25x**.
+- **Summary:** Systematic profiling-driven optimization accelerated the transformer block **5.49x** over the naive CUDA baseline (`1.118 → 0.2035 ms`, **1,317x** over CPU) device-only and **4.04x** end-to-end with transfers (`1.386 → 0.343 ms`, **781x** over CPU), with warm-L2 custom kernel compute sped up **14.03x**.
 - **Next High-Leverage Optimizations:**
   1. **Kernel Fusion:** Fuse `Residual + LayerNorm` and `FFN1 GEMM + GELU` (`cublasLt` epilogue) to remove 2–3 launches and ~5 MB of intermediate global/L2 round-trips.
   2. **Scratch Buffer Reuse:** Drop unused `b.q`/`b.k`/`b.v` allocations under `qkv_direct` and alias non-overlapping activations.
-  3. **FP16/BF16 + Tensor Cores:** Now that FP32 SIMT cuBLAS GEMMs (`61%`) and compute/smem-bound Attention v3 (`27%`, `74.5%` SM / `92.4%` L1/smem) dominate, Tensor Cores (`cublasGemmEx` + WMMA/FlashAttention-2 register tiling) are required for the next multi-x leap.
+  3. **FP16/BF16 + Tensor Cores:** Now that FP32 SIMT cuBLAS GEMMs (`65.0%`) and compute/smem-bound Attention v3 (`29.6%`, `74.5%` SM / `92.4%` L1/smem) represent **94.6%** of warm-L2 compute, Tensor Cores (`cublasGemmEx` + WMMA/FlashAttention-2 register tiling) are required for the next multi-x leap.
 
 ---
 
 ## 7. Recommended Figures (Exact Data Ready to Plot)
 
 1. **Figure 1 (Page 2) — Per-Kernel NCU Speedup & Architectural Shift (`v1` vs. Best Opt):**
-   - *Panel A (Bar chart, log or linear speedup vs v1):* Attention `18.4x`, LayerNorm `11.4x`, Softmax `7.5x`, GELU `1.25x`, Residual `0.99x` (annotate Attention v2 `0.96x`, Softmax v3 `1.00x`).
-   - *Panel B (Grouped bars, % of peak for Attention / LN / Softmax / GELU / Residual):*
+   - *Panel A (Bar chart, speedup vs v1):* Attention `18.4x`, LayerNorm `11.4x`, Softmax `7.5x`, GELU `1.25x`, Residual `0.99x` (annotate Attention v2 `0.96x`, Softmax v3 `1.00x`).
+   - *Panel B–D (Grouped bars, % of peak for Attention / LN / Softmax / GELU / Residual):*
      - Achieved Occ: `5.6→70.2`, `8.3→44.2`, `8.2→76.0`, `74.0→75.4`, `80.8→81.2`
      - SM Throughput: `4.2→74.5`, `1.3→13.1`, `3.8→31.1`, `25.6→23.0`, `19.3→5.8`
      - DRAM Throughput: `0.7→7.1`, `3.3→27.6`, `9.8→53.8`, `60.7→74.9`, `83.6→84.1`
@@ -152,9 +153,9 @@
    - `streams N`: `[0.2208, 0.2334, 0.3614, 0.6857]` (dashed baseline `gpu = 0.2198`)
    - `graph N`: `[0.2035, 0.2215, 0.2491, 0.2572]` (clearly highlights `2.67x` gap vs `streams 8` and `0.2035` optimum at `N=1`)
    - `e2e N` (pinned): `[0.3430, 0.3689, 0.5178, 0.8500]` (dashed baseline `e2e 0 pageable = 0.4939`)
-3. **Figure 3 (Page 4) — Pipeline Progression & Bottleneck Inversion (Stacked Bar, NCU Median `us` + Live `ms` Line):**
-   - Stacked NCU bars for **P1** (`1693 us`: Attn `1360`, LN `141`, GELU+Res `24`, cuBLAS `168`) vs **P2** (`1399 us`) vs **P3** (`1546 us`) vs **P4** (`276 us`) vs **P7** (`275 us`: Attn `74`, LN `13`, GELU+Res `20`, cuBLAS `168`).
-   - Overlay or paired bar showing live CUDA-event progression: `P1 1.118 -> P2 1.014 -> P3 1.228 -> P4 0.237 -> P7 0.220 -> P7+graph1 0.204 ms`.
+3. **Figure 3 (Page 4) — Pipeline Progression & Bottleneck Inversion (Warm-L2 `nsys` Breakdown + Live `ms` Ladder):**
+   - *Panel A (Stacked `nsys` bars, us):* **P1** (`1,114 us`: cuBLAS `128`, Attn `836`, LN+GELU+Res `115`, D2D `5`, Gaps `31`), **P6** (`229 us`: cuBLAS `126`, Attn `57`, Other `10`, D2D `5`, Gaps `31`), **P7** (`217 us`: cuBLAS `126`, Attn `57`, Other `10`, Gaps `23`), **P7+grp1** (`201 us`: cuBLAS `125`, Attn `57`, Other `10`, Gaps `8`).
+   - *Panel B (Live CUDA-event ladder, ms):* `P1 1.118 → P2 1.014 → P3 1.228 → P4 0.237 → P5 0.237 → P6 0.236 → P7 0.220 → P7+grp1 0.204 ms`.
 
 ---
 
@@ -180,4 +181,4 @@
   5. Course lecture slides (*Computação Paralela* Lectures 10–12).
 - **Acknowledgements:** Course staff, starter-kit authors, tools used.
 - **Individual Contributions:** Explicit per-member breakdown of Phase 1, Phase 2, Phase 3, profiling, and report writing (directly determines the `0.5S` individual grade component!).
-- **Comments:** Brief reflection on hardware differences (RTX 5070 + Nsight Compute on Windows WDDM vs cluster GPU + `nvprof`, and absence of `nsys`).
+- **Comments:** Brief reflection on hardware/tooling differences (RTX 5070 + complementary `ncu` & `nsys` on Windows WDDM vs cluster GPU + `nvprof`, and how pairing `ncu` with `nsys` cleanly separated per-kernel microarchitecture from system-level timelines, copies, and dispatch overhead).

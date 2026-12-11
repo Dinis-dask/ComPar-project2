@@ -1,0 +1,66 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\citation{radford2019gpt2}
+\@writefile{toc}{\contentsline {section}{Abstract}{1}{section*.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction, Workload \& Methodology}{1}{section.1}\protected@file@percent }
+\newlabel{sec:intro}{{1}{1}{Introduction, Workload \& Methodology}{section.1}{}}
+\@writefile{toc}{\contentsline {paragraph}{Workload \& Hardware.}{1}{section*.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Methodology \& Validation.}{1}{section*.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {2}Phase 1: Baselines \& Diagnosis}{1}{section.2}\protected@file@percent }
+\newlabel{sec:phase1}{{2}{1}{Phase 1: Baselines \& Diagnosis}{section.2}{}}
+\@writefile{toc}{\contentsline {paragraph}{Block-Size Sweep.}{1}{section*.8}\protected@file@percent }
+\citation{nvidia2018warp,compar2026lectures}
+\citation{milakov2018online}
+\citation{dao2022flashattention}
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces Three-way standalone kernel comparison: CPU reference vs.\ Phase\nonbreakingspace 1 CUDA (\texttt  {v1}) vs.\ best Phase\nonbreakingspace 3 CUDA. NCU times are medians (locked clock, cold L2); Live times are 5-run warmed medians (sub-$10\,\mu \text  {s}$ live kernels include $\approx 1$--$3\,\mu \text  {s}$ WDDM jitter). Intermediate results: Softmax\nonbreakingspace \texttt  {v3} $= 6.05\,\mu \text  {s}$ NCU (flat); Attention\nonbreakingspace \texttt  {v2} $= 1{,}420.0\,\mu \text  {s}$ NCU / $1{,}049.7\,\mu \text  {s}$ Live (regression).}}{2}{table.caption.5}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{tab:master}{{1}{2}{Three-way standalone kernel comparison: CPU reference vs.\ Phase~1 CUDA (\texttt {v1}) vs.\ best Phase~3 CUDA. NCU times are medians (locked clock, cold L2); Live times are 5-run warmed medians (sub-$10\,\mu \text {s}$ live kernels include $\approx 1$--$3\,\mu \text {s}$ WDDM jitter). Intermediate results: Softmax~\texttt {v3} $= 6.05\,\mu \text {s}$ NCU (flat); Attention~\texttt {v2} $= 1{,}420.0\,\mu \text {s}$ NCU / $1{,}049.7\,\mu \text {s}$ Live (regression)}{table.caption.5}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Standalone kernel optimization impact (Nsight Compute medians). (a)\nonbreakingspace Speedup vs.\ \texttt  {v1}, highlighting the Attention\nonbreakingspace \texttt  {v2}$^*$ regression ($0.96\times $) vs.\ Attention\nonbreakingspace \texttt  {v3} ($18.4\times $). (b--d)\nonbreakingspace Utilization shift from \texttt  {v1} (gray) to best optimized kernel (colored) across occupancy, SM compute, and DRAM bandwidth.}}{2}{figure.caption.6}\protected@file@percent }
+\newlabel{fig:kernels}{{1}{2}{Standalone kernel optimization impact (Nsight Compute medians). (a)~Speedup vs.\ \texttt {v1}, highlighting the Attention~\texttt {v2}$^*$ regression ($0.96\times $) vs.\ Attention~\texttt {v3} ($18.4\times $). (b--d)~Utilization shift from \texttt {v1} (gray) to best optimized kernel (colored) across occupancy, SM compute, and DRAM bandwidth}{figure.caption.6}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {3}Phase 3: Kernel Optimizations}{2}{section.3}\protected@file@percent }
+\newlabel{sec:phase3}{{3}{2}{Phase 3: Kernel Optimizations}{section.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.1}LayerNorm (\texttt  {v2}) \& Softmax (\texttt  {v2}, \texttt  {v3})}{2}{subsection.3.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Warp-per-Row + Register Caching (\texttt  {v2}).}{2}{section*.10}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Why Online Softmax (\texttt  {v3}) Was Flat.}{2}{section*.11}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.2}Causal Multi-Head Attention (\texttt  {v2}, \texttt  {v3})}{2}{subsection.3.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Why Isolated KV Tiling (\texttt  {v2}) Regressed.}{2}{section*.12}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Full Redesign (\texttt  {v3}): Tiling + Warp-per-Query + Online Softmax.}{2}{section*.13}\protected@file@percent }
+\citation{nvidia2025bestpractices}
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Phase\nonbreakingspace 2 \texttt  {block\_forward} scaling on Preset\nonbreakingspace 1 (all \texttt  {v1} + $3\times $\,\texttt  {cudaMemcpy2D}) and Preset\nonbreakingspace 7 (best Phase\nonbreakingspace 3 + \texttt  {qkv\_direct}). Baseline modes are 5-run medians; $N$-stream sweeps are 3-run medians ($10$ passes/run).}}{3}{table.caption.9}\protected@file@percent }
+\newlabel{tab:phase2}{{2}{3}{Phase~2 \texttt {block\_forward} scaling on Preset~1 (all \texttt {v1} + $3\times $\,\texttt {cudaMemcpy2D}) and Preset~7 (best Phase~3 + \texttt {qkv\_direct}). Baseline modes are 5-run medians; $N$-stream sweeps are 3-run medians ($10$ passes/run)}{table.caption.9}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.3}Vectorized GELU (\texttt  {v2}) \& Residual (\texttt  {v2})}{3}{subsection.3.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4}Phase 2: Async Streams \& CUDA Graphs}{3}{section.4}\protected@file@percent }
+\newlabel{sec:phase2}{{4}{3}{Phase 2: Async Streams \& CUDA Graphs}{section.4}{}}
+\@writefile{toc}{\contentsline {paragraph}{1. Multi-Stream Compute Slicing (\texttt  {streams N > 1}) Fails.}{3}{section*.17}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces Phase\nonbreakingspace 2 latency scaling on Preset\nonbreakingspace 7 ($N \in \{1,2,4,8\}$). Slicing degrades compute monotonically; \texttt  {e2e 1} saves $151\,\mu \text  {s}$ ($1.44\times $); \texttt  {graph 1} reclaims $16.3\,\mu \text  {s}$ ($1.08\times $); \texttt  {graph 8} vs.\ \texttt  {streams 8} isolates a $2.67\times $ dispatch gap.}}{3}{figure.caption.14}\protected@file@percent }
+\newlabel{fig:phase2}{{2}{3}{Phase~2 latency scaling on Preset~7 ($N \in \{1,2,4,8\}$). Slicing degrades compute monotonically; \texttt {e2e 1} saves $151\,\mu \text {s}$ ($1.44\times $); \texttt {graph 1} reclaims $16.3\,\mu \text {s}$ ($1.08\times $); \texttt {graph 8} vs.\ \texttt {streams 8} isolates a $2.67\times $ dispatch gap}{figure.caption.14}{}}
+\@writefile{toc}{\contentsline {paragraph}{2. Pinned Transfers (\texttt  {e2e 1}) Eliminate Blocking Staging Stalls.}{3}{section*.18}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{3. CUDA Graphs (\texttt  {graph 1}) Collapse Inter-Kernel Gaps.}{3}{section*.19}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5}Pipeline Integration \& Amdahl Analysis}{3}{section.5}\protected@file@percent }
+\newlabel{sec:pipeline}{{5}{3}{Pipeline Integration \& Amdahl Analysis}{section.5}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Incremental \texttt  {block\_forward} progression (CPU $= 268.036$\,ms). Live times are 5-run unprofiled medians; milestone stages (P1, P6, P7, P7+\texttt  {graph 1}) report warm-L2 Nsight Systems pass spans (kernels + D2D/dispatch gaps), while intermediate presets (P2--P5) cite \texttt  {ncu} kernel attribution without overlap. End-to-end with transfers: P7 \texttt  {e2e 1} $= 0.3430$\,ms ($4.04\times $ vs.\ P1 \texttt  {e2e 0}, $781\times $ vs.\ CPU).}}{4}{table.caption.15}\protected@file@percent }
+\newlabel{tab:ladder}{{3}{4}{Incremental \texttt {block\_forward} progression (CPU $= 268.036$\,ms). Live times are 5-run unprofiled medians; milestone stages (P1, P6, P7, P7+\texttt {graph 1}) report warm-L2 Nsight Systems pass spans (kernels + D2D/dispatch gaps), while intermediate presets (P2--P5) cite \texttt {ncu} kernel attribution without overlap. End-to-end with transfers: P7 \texttt {e2e 1} $= 0.3430$\,ms ($4.04\times $ vs.\ P1 \texttt {e2e 0}, $781\times $ vs.\ CPU)}{table.caption.15}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces End-to-end pipeline progression. (a)\nonbreakingspace Warm-L2 Nsight Systems breakdown for P1 ($1{,}114\,\mu \text  {s}$), P6 ($229\,\mu \text  {s}$), P7 ($217\,\mu \text  {s}$), and P7+\texttt  {graph 1} ($201\,\mu \text  {s}$), showing custom kernels shrinking $14.0\times $ ($951 \to 68\,\mu \text  {s}$), cuBLAS rising to $65.0\%$, \texttt  {qkv\_direct} removing $3\times $\,\texttt  {cudaMemcpy2D}, and \texttt  {graph 1} collapsing dispatch gaps ($23.2 \to 8.4\,\mu \text  {s}$). (b)\nonbreakingspace Live CUDA-event ladder across Presets\nonbreakingspace 1--7 and \texttt  {graph 1}, reaching $0.2035$\,ms ($5.49\times $ over P1, $1{,}317\times $ over CPU).}}{4}{figure.caption.16}\protected@file@percent }
+\newlabel{fig:pipeline}{{3}{4}{End-to-end pipeline progression. (a)~Warm-L2 Nsight Systems breakdown for P1 ($1{,}114\,\mu \text {s}$), P6 ($229\,\mu \text {s}$), P7 ($217\,\mu \text {s}$), and P7+\texttt {graph 1} ($201\,\mu \text {s}$), showing custom kernels shrinking $14.0\times $ ($951 \to 68\,\mu \text {s}$), cuBLAS rising to $65.0\%$, \texttt {qkv\_direct} removing $3\times $\,\texttt {cudaMemcpy2D}, and \texttt {graph 1} collapsing dispatch gaps ($23.2 \to 8.4\,\mu \text {s}$). (b)~Live CUDA-event ladder across Presets~1--7 and \texttt {graph 1}, reaching $0.2035$\,ms ($5.49\times $ over P1, $1{,}317\times $ over CPU)}{figure.caption.16}{}}
+\@writefile{toc}{\contentsline {paragraph}{Zero-Copy Interleaved QKV (\texttt  {qkv\_direct}, P7) \& Final Profile.}{4}{section*.20}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6}Conclusions \& Future Work}{4}{section.6}\protected@file@percent }
+\newlabel{sec:conclusions}{{6}{4}{Conclusions \& Future Work}{section.6}{}}
+\@writefile{toc}{\contentsline {paragraph}{Future Work.}{4}{section*.21}\protected@file@percent }
+\bibstyle{acm}
+\bibdata{refs}
+\bibcite{dao2022flashattention}{{1}{2022}{{Dao et~al\mbox  {.}}}{{}}}
+\bibcite{nvidia2018warp}{{2}{2018}{{Lin and Grover}}{{}}}
+\bibcite{milakov2018online}{{3}{2018}{{Milakov and Gimelshein}}{{}}}
+\bibcite{nvidia2025bestpractices}{{4}{2025}{{NVIDIA Corporation}}{{}}}
+\bibcite{compar2026lectures}{{5}{2026}{{Paulino}}{{}}}
+\bibcite{radford2019gpt2}{{6}{2019}{{Radford et~al\mbox  {.}}}{{}}}
+\newlabel{tocindent-1}{0pt}
+\newlabel{tocindent0}{0pt}
+\newlabel{tocindent1}{4.185pt}
+\newlabel{tocindent2}{10.34999pt}
+\newlabel{tocindent3}{0pt}
+\@writefile{toc}{\contentsline {section}{References}{5}{section*.23}\protected@file@percent }
+\newlabel{TotPages}{{5}{5}{}{page.5}{}}
+\gdef \@abspage@last{5}
