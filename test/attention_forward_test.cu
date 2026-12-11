@@ -169,3 +169,25 @@ TEST(AttentionForward, V1Streams) {
     constexpr int nstreams = 4;
     attention_forward_streams_test(version, nstreams);
 }
+
+TEST(AttentionForward, V2) {
+    constexpr auto version = 2;
+    attention_forward_test(version);
+}
+
+TEST(AttentionForward, V2Streams) {
+    constexpr auto version = 2;
+    constexpr int nstreams = 4;
+    attention_forward_streams_test(version, nstreams);
+}
+
+TEST(AttentionForward, V3) {
+    constexpr auto version = 3;
+    attention_forward_test(version);
+}
+
+TEST(AttentionForward, V3Streams) {
+    constexpr auto version = 3;
+    constexpr int nstreams = 4;
+    attention_forward_streams_test(version, nstreams);
+}

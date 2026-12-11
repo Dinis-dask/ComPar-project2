@@ -132,3 +132,36 @@ TEST(Gelu, V1Streams) {
     constexpr int nstreams = 4;
     gelu_streams_test(version, nstreams);
 }
+
+TEST(Gelu, V2) {
+    constexpr auto version = 2;
+    gelue_test(version);
+}
+
+TEST(Gelu, V2Streams) {
+    constexpr auto version = 2;
+    constexpr int nstreams = 4;
+    gelu_streams_test(version, nstreams);
+}
+
+TEST(Gelu, V2NonMultipleOf4) {
+    for (const int N : {1, 3, 5, 1027}) {
+        std::srand(1234); // NOLINT(cert-msc51-cpp)
+        std::vector<float> h_inp(N), h_out(N), h_ref(N);
+        fill_random(h_inp.data(), N, -3.0f, 3.0f);
+        gelu_forward_cpu(h_ref.data(), h_inp.data(), N);
+
+        float *d_inp, *d_out;
+        CUDA_CHECK(cudaMalloc(&d_inp, N * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_out, N * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_inp, h_inp.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+
+        gelu_forward(2, d_out, d_inp, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
+        EXPECT_TRUE(check_tensor(h_out.data(), h_ref.data(), N, 1e-3f, "gelu_forward v2 (tail)"));
+
+        CUDA_CHECK(cudaFree(d_inp));
+        CUDA_CHECK(cudaFree(d_out));
+    }
+}

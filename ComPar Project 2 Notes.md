@@ -190,96 +190,71 @@ On the other hand, the less blocks one has, the more a thread synchronization ba
 
 With that said, we should use a different block count for every operation, depending on its specific kernel needs (inferred from baseline profiling).
 
-Another problem which might occur, even with 100% theoretical occupancy, is that we may not be assigning enough tasks to fill the blocks we have... In that case, we might want to increase the number of blocks, so that we have more, smaller blocks, which can fit the SMs' capacity or, if that doesn't solve the problem, we might infer that there are function, which simply do not expose enough parallelism to saturate the GPU and will therefore try alternatives like Concurrent grids.
+Another problem that can occur—even with 100% theoretical occupancy—is that a kernel's grid simply does not expose enough thread blocks or warps to fill the 48 SMs (e.g., 1 thread per row in LayerNorm/SoftMax or 1 thread per query in Attention). In that case, we follow a structured **Profiling -> Hypothesis -> Test -> New Hypothesis** loop:
+1. First test whether **adjusting block size / block count** alone improves achieved occupancy.
+2. If it does not, diagnose *why*:
+   - If the kernel exposes too few blocks/warps (low grid parallelism), **change the parallelization granularity** (e.g. 1 thread/row -> 1 warp/row, 1 thread/query -> 1 warp/query + tiling) so a single grid genuinely saturates the SMs.
+   - If the kernel already achieves high occupancy (~75–82%) and is memory-bandwidth bound (Residual, GELU), focus on **memory efficiency per thread** (e.g. 128-bit `float4` vectorized loads/stores) rather than block-size tuning alone.
+   - Where a single operation still cannot saturate the GPU on its own (e.g. LayerNorm at 0.44 waves/SM or short pipeline stages), apply **Concurrent Grids** (Lecture 10-12, slide 77) at the **pipeline level**—launching independent batch slices or different operations onto separate non-blocking streams—rather than splitting one isolated kernel's input into smaller grids (which keeps total block count unchanged and only adds launch/sync overhead).
 
-#### Baseline Operation Bottlenecks:
+#### Baseline Operation Bottlenecks (Profiling -> Hypothesis -> Test):
 ---
 ##### Masked Multi Head Self Attention
-Baseline Block Count: 576
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	5.59
-Achieved Active Warps Per SM [warp]	2.68
-
-The clear limit here is grid size, let's try increasing the block count to see if we can increase achieved occupancy.
-
-Block Count: 768
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	4.33
-Achieved Active Warps Per SM [warp]	2.08
-
-We can't, actually it worsened the result, therefore we must find another way of throwing more computations at the SMs. As seen on the lectures we will try using Concurrent grids.
+- **Baseline Profiling (`v1`, 1 thread/query, 128 threads/block; 48 SMs x 12 = 576 resident block slots):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `5.59` (2.68 active warps/SM)
+- **Hypothesis 1 (Block-size tuning):** The grid is too small (32 blocks of 128 threads for 48 SMs). Reducing block size to 96 threads (768 resident block slots -> more, smaller blocks) might distribute work more evenly and raise achieved occupancy.
+- **Test 1 (96 threads/block / 768 block capacity):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `4.33` (2.08 active warps/SM)
+- **Conclusion:** Achieved occupancy actually *worsened*. Because each thread handles an entire query (with `scores[MAX_T]` in local memory and uncoalesced Q/K/V accesses), changing block size cannot create enough parallel work to fill 48 SMs.
+- **New Hypothesis 2 (Parallelization granularity + tiling, Phase 3):** Change the mapping from 1 thread/query to **1 warp/query** with **shared-memory KV tiling** and **online softmax** (`v2` -> `v3`), expanding the grid to 512 blocks of 256 threads (16 x 4 x 8), coalescing all Q/K/V/O accesses, and eliminating local-memory spills.
 
 ##### SoftMax
-Baseline Block Count: 576
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	8.24
-Achieved Active Warps Per SM [warp]	3.96
-
-We didn't test these block counts as Layer Normalization had no TODOs indicating we should optimize them, and it seems to be a very similar situation to the one we saw at Masked Multi Head Self Attention. We will therefore try applying the same methods.
+- **Baseline Profiling (`v1`, 1 thread/row, 128 threads/block; 32 blocks for 48 SMs):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `8.24` (3.96 active warps/SM)
+- **Hypothesis & Conclusion:** Same root cause as Attention `v1`: 1 thread/row produces only 32 blocks for 48 SMs and uncoalesced strided reads across rows (L1/TEX throughput 82.9%). Block-size tuning alone cannot fix the underlying parallelism deficit.
+- **New Hypothesis (Parallelization granularity, Phase 3):** Map **1 warp per row** with the row kept in registers and warp-shuffle reductions (`v2`), then combine max+sum into an **online normalizer** (`v3`).
+- **Test Result (`v2` profiled above):** Grid expands 32 -> 512 blocks (1.78 waves/SM), achieved occupancy jumps **8.2% -> 76.0%**, and duration drops **45.62 us -> 6.12 us (7.5x speedup)**.
 
 ##### Layer Normalization
-Baseline Block Count: 576
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	8.32
-Achieved Active Warps Per SM [warp]	3.99
-
-We didn't test these block counts as Layer Normalization had no TODOs indicating we should optimize them, and it seems to be a very similar situation to the one we saw at Masked Multi Head Self Attention. We will therefore try applying the same methods.
+- **Baseline Profiling (`v1`, 1 thread/row, 128 threads/block; 8 blocks for 48 SMs):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `8.32` (3.99 active warps/SM)
+- **Hypothesis & Conclusion:** Same root cause as SoftMax `v1`, even more severe: 1024 rows / 128 threads = only 8 blocks, leaving 40 of 48 SMs completely idle.
+- **New Hypothesis (Parallelization granularity, Phase 3):** Map **1 warp per row** with the row kept in registers and warp-shuffle reductions (`v2`).
+- **Test Result (`v2` profiled above):** Grid expands 8 -> 128 blocks (0.44 waves/SM), achieved occupancy jumps **8.3% -> 44.2%**, and duration drops **70.03 us -> 6.16 us (11.4x speedup)**. Because `rows = 1024` exposes at most 1024 warps (vs. 2304 resident warp slots on 48 SMs), a single LayerNorm call still cannot fully fill the GPU—making it a prime candidate to overlap with *other* work at the pipeline level (Concurrent Grids / streams) or fuse with Residual Add.
 
 ##### Residual Addition
-Notes:
--> No Synchronization needed
-
-Baseline Block Count: 288
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	80.97
-Achieved Active Warps Per SM [warp]	38.87
-
-Not as acute of a drop in occupancy as in Masked Multi Head Self Attention and the block count is lower, we may get away with increasing the number of blocks, let's try it.
-
-Block Count: 576
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	81.92
-Achieved Active Warps Per SM [warp]	39.32
-
-It did improve, but ever so slightly (around 1%), which is clearly not enough, we might also need to consider using Concurrent grids.
+- **Notes:** Element-wise, no synchronization needed; strictly memory-bandwidth bound (2 reads + 1 write per float).
+- **Baseline Profiling (`v1`, 256 threads/block; 288 resident block slots):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `80.97` (38.87 active warps/SM)
+- **Hypothesis 1 (Block-size tuning):** Occupancy is already high (~81%), so halving block size to 128 threads (576 resident block slots) may smooth tail effects and push achieved occupancy closer to 100%.
+- **Test 1 (128 threads/block / 576 block capacity):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `81.92` (39.32 active warps/SM)
+- **Conclusion:** Only a ~1% occupancy gain—occupancy is no longer the bottleneck.
+- **New Hypothesis 2 (Memory throughput, Phase 3):** Use **128-bit vectorized `float4` loads/stores** (`v2`, Lecture 10-12 slides 35 & 51) to cut memory instructions by 4x and saturate DRAM bandwidth more effectively.
 
 ##### GELU Activation Function
-Notes:
--> No Synchronization needed
+- **Notes:** Element-wise, no synchronization needed.
+- **Baseline Profiling (`v1`, 256 threads/block; 288 resident block slots):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `74.06` (35.55 active warps/SM)
+- **Hypothesis 1 (Block-size tuning):** Test 128 threads/block (576 resident block slots) to see if smaller blocks improve achieved occupancy.
+- **Test 1 (128 threads/block / 576 block capacity):**
+  - Theoretical Occupancy [%]: `100` (48 warps/SM)
+  - Achieved Occupancy [%]: `73.94` (35.49 active warps/SM)
+- **Conclusion:** Slightly worse (-0.12%); as with Residual Addition, occupancy is already high enough to hide latency and block-size tuning yields no gain.
+- **New Hypothesis 2 (Memory throughput & ILP, Phase 3):** Use **128-bit vectorized `float4` loads/stores** (`v2`), cutting memory instructions by 4x and exposing instruction-level parallelism (ILP) across 4 independent `tanhf` evaluations per thread.
 
-Baseline Block Count: 288
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	74.06
-Achieved Active Warps Per SM [warp]	35.55
-
-Not as acute of a drop in occupancy as in Masked Multi Head Self Attention, but also slightly more than in Residual Addition, the block count is low though, we may get away with increasing the number of blocks, let's try it.
-
-Block Count: 576
-
-Theoretical Occupancy [%]	100
-Theoretical Active Warps per SM [warp]	48
-Achieved Occupancy [%]	73.94
-Achieved Active Warps Per SM [warp]	35.49
-
-This time we also observe a decrease in achieved occupancy here, therefore block count alone will probably not help us much, let's try applying Concurrent grids here too.
-
-#### Using Concurrent Grids
+#### Using Concurrent Grids (Pipeline Level, not Single-Kernel Level)
 ---
-Current Status: Everything is due.
+- **Why NOT inside a single isolated kernel:** Concurrent grids (Lecture 10-12, slide 77) is meant for launching *different functions* or *independent workloads* into different streams when no single grid saturates the GPU. Splitting one isolated kernel's input into $K$ sub-grids on $K$ streams keeps the total number of thread blocks identical ($K \times (G/K) = G$), so it cannot increase GPU occupancy—it only adds $K\times$ launch overhead and fork/join synchronization cost.
+- **Where it DOES apply (Phase 2 & Pipeline Optimization):** At the transformer-block pipeline level (`block_forward.cu` in `streams` and `graph` modes), splitting the batch across multiple non-blocking CUDA streams lets independent batch slices execute *different* pipeline stages concurrently (e.g., overlapping under-full kernels like LayerNorm or `cudaMemcpy2DAsync` QKV splits on one stream with cuBLAS GEMMs or Attention on other streams), and pairing this with CUDA Graphs removes the CPU launch overhead.
+- Current Status: Pipeline `streams`, `e2e`, and `graph` modes implemented in `block_forward.cu`; profiling analysis with the optimized `v2`/`v3` kernels is next.
 
 
 #### Optimizing the Pipeline

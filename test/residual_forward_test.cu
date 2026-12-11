@@ -143,3 +143,40 @@ TEST(ResidualForward, V1Streams) {
     residual_forward_streams_test(version, nstreams);
 }
 
+TEST(ResidualForward, V2) {
+    constexpr auto version = 2;
+    residual_forward_test(version);
+}
+
+TEST(ResidualForward, V2Streams) {
+    constexpr auto version = 2;
+    constexpr int nstreams = 4;
+    residual_forward_streams_test(version, nstreams);
+}
+
+TEST(ResidualForward, V2NonMultipleOf4) {
+    for (const int N : {1, 3, 5, 1027}) {
+        std::srand(1234); // NOLINT(cert-msc51-cpp)
+        std::vector<float> h_a(N), h_b(N), h_out(N), h_ref(N);
+        fill_random(h_a.data(), N, -2.0f, 2.0f);
+        fill_random(h_b.data(), N, -2.0f, 2.0f);
+        residual_forward_cpu(h_ref.data(), h_a.data(), h_b.data(), N);
+
+        float *d_a, *d_b, *d_out;
+        CUDA_CHECK(cudaMalloc(&d_a, N * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_b, N * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_out, N * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+
+        residual_forward(2, d_out, d_a, d_b, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
+        EXPECT_TRUE(check_tensor(h_out.data(), h_ref.data(), N, 1e-4f, "residual_forward v2 (tail)"));
+
+        CUDA_CHECK(cudaFree(d_a));
+        CUDA_CHECK(cudaFree(d_b));
+        CUDA_CHECK(cudaFree(d_out));
+    }
+}
+
