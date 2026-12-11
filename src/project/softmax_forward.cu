@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
+#include "warp_reduce.cuh"
 
 
 __global__ static void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
@@ -28,6 +29,62 @@ __global__ static void softmax_forward_kernel(float* out, const float* inp, int 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Softmax v2: one WARP per row, row kept in registers.
+//
+// Profiling of v1 (RTX 5070, rows = B*NH*T = 4096, C = T = 128) showed:
+//  - 32 blocks for 48 SMs (Waves Per SM 0.06, achieved occupancy 8.2%);
+//  - uncoalesced accesses (L1/TEX throughput 83% vs 3.9% compute);
+//  - each row read three times (max, exp + sum, normalize).
+// v2:
+//  - one warp per row, 8 rows per 256-thread block -> 512 blocks;
+//  - lane l handles columns l, l+32, ...: coalesced loads and stores;
+//  - each lane keeps its C/32 values (4 for C = 128) in registers: the row is
+//    read once and written once;
+//  - row max and sum of exponentials are warp-shuffle reductions (no shared
+//    memory, no __syncthreads()). Still numerically stable (subtracts the max).
+// Requires C % 32 == 0 and C <= 32 * SM_V2_MAX_PER_LANE.
+// ---------------------------------------------------------------------------
+#define SM_V2_BLOCK 256          // 8 warps -> 8 rows per block
+#define SM_V2_MAX_PER_LANE 8     // registers per lane for the row: supports C <= 256 (= MAX_T)
+
+__global__ static void softmax_forward_kernel_v2(float* out, const float* inp, int rows, int C) {
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + threadIdx.x / WARP_SIZE;  // one warp per row
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (row >= rows) return;      // the whole warp leaves together (shuffles stay safe)
+
+    const float* x = inp + static_cast<std::size_t>(row) * C;
+    float* y = out + static_cast<std::size_t>(row) * C;
+    const int per_lane = C / WARP_SIZE;
+
+    // 1. single coalesced read of the row into registers + row maximum
+    float v[SM_V2_MAX_PER_LANE];
+    float maxv = -3.402823466e+38f;  // -FLT_MAX
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++) {
+        v[i] = (i < per_lane) ? x[lane + i * WARP_SIZE] : -3.402823466e+38f;
+        maxv = fmaxf(maxv, v[i]);
+    }
+    maxv = warp_reduce_max(maxv);
+
+    // 2. exponentials (kept in registers) and their sum
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++) {
+        if (i < per_lane) {
+            v[i] = expf(v[i] - maxv);
+            sum += v[i];
+        }
+    }
+    sum = warp_reduce_sum(sum);
+
+    // 3. normalize; single coalesced write of the row
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++)
+        if (i < per_lane) y[lane + i * WARP_SIZE] = v[i] / sum;
+}
+
 // Launcher: enqueues the selected kernel version on `stream` (Phase 2).
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C,
                      cudaStream_t stream) {
@@ -36,6 +93,19 @@ void softmax_forward(const int version, float* d_out, const float* d_inp, const 
             int block = 128;
             int grid = (rows + block - 1) / block;
             softmax_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_inp, rows, C);
+            break;
+        }
+
+        case 2: {
+            if (C % WARP_SIZE != 0 || C > WARP_SIZE * SM_V2_MAX_PER_LANE) {
+                std::cerr << "softmax_forward v2: C must be a multiple of 32 and <= "
+                          << WARP_SIZE * SM_V2_MAX_PER_LANE << std::endl;
+                std::exit(1);
+            }
+            const int block = SM_V2_BLOCK;
+            const int rows_per_block = block / WARP_SIZE;
+            const int grid = (rows + rows_per_block - 1) / rows_per_block;
+            softmax_forward_kernel_v2<<<grid, block, 0, stream>>>(d_out, d_inp, rows, C);
             break;
         }
 
