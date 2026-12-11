@@ -4,6 +4,11 @@
 // common/cublas_linear.cu -- not part of this kernel).
 //
 // q, k, v, out: [B, T, NH, HS] contiguous (== [B, T, C] with C = NH*HS).
+// Phase 2: the kernels take the row stride `ld` (in floats) of q/k/v as a
+// parameter. ld = C for separate Q/K/V buffers; ld = 3*C when Q, K and V are
+// read directly from the interleaved [B*T, 3*C] output of the QKV projection
+// (see attention_forward_qkv), which removes the three Q/K/V split copies.
+// The output always has row stride C.
 //
 // This is the centerpiece kernel of the project
 
@@ -26,7 +31,7 @@
 #define ATTN_V3_BKV 32
 
 __global__ static void attention_forward_kernel(float* out, const float* q, const float* k,
-                                           const float* v, int B, int T, int NH, int HS) {
+                                           const float* v, int B, int T, int NH, int HS, int ld) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < B * NH * T) {
         int t = idx % T;
@@ -37,11 +42,11 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
         float scale = 1.0f / sqrtf((float)HS);
         float scores[MAX_T];  
 
-        const float* qt = q + (static_cast<std::size_t>(b) * T + t) * C + static_cast<std::size_t>(h) * HS;
+        const float* qt = q + (static_cast<std::size_t>(b) * T + t) * ld + static_cast<std::size_t>(h) * HS;
 
         float maxv = -1e30f;
         for (int t2 = 0; t2 <= t; t2++) {
-            const float* kt2 = k + (static_cast<std::size_t>(b) * T + t2) * C + static_cast<std::size_t>(h) * HS;
+            const float* kt2 = k + (static_cast<std::size_t>(b) * T + t2) * ld + static_cast<std::size_t>(h) * HS;
             float dot = 0.0f;
             for (int s = 0; s < HS; s++) dot += qt[s] * kt2[s];
             dot *= scale;
@@ -60,7 +65,7 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
         float* ot = out + (static_cast<std::size_t>(b) * T + t) * C + static_cast<std::size_t>(h) * HS;
         for (int s = 0; s < HS; s++) ot[s] = 0.0f;
         for (int t2 = 0; t2 <= t; t2++) {
-            const float* vt2 = v + (static_cast<std::size_t>(b) * T + t2) * C + static_cast<std::size_t>(h) * HS;
+            const float* vt2 = v + (static_cast<std::size_t>(b) * T + t2) * ld + static_cast<std::size_t>(h) * HS;
             float w = scores[t2];
             for (int s = 0; s < HS; s++) ot[s] += w * vt2[s];
         }
@@ -88,7 +93,7 @@ __global__ static void attention_forward_kernel_v2(float* __restrict__ out,
                                                    const float* __restrict__ q,
                                                    const float* __restrict__ k,
                                                    const float* __restrict__ v,
-                                                   int B, int T, int NH, int HS) {
+                                                   int B, int T, int NH, int HS, int ld) {
     extern __shared__ float s_tile[];  // ATTN_V2_BKV * HS floats (reused for K then V)
 
     const int b = blockIdx.z;
@@ -99,14 +104,16 @@ __global__ static void attention_forward_kernel_v2(float* __restrict__ out,
     const int C = NH * HS;
     const float scale = 1.0f / sqrtf(static_cast<float>(HS));
 
-    const std::size_t bh_offset =
+    const std::size_t bh_offset =      // output: row stride C
         static_cast<std::size_t>(b) * T * C + static_cast<std::size_t>(h) * HS;
-    const float* q_head = q + bh_offset;
-    const float* k_head = k + bh_offset;
-    const float* v_head = v + bh_offset;
+    const std::size_t bh_offset_in =   // q/k/v: row stride ld
+        static_cast<std::size_t>(b) * T * ld + static_cast<std::size_t>(h) * HS;
+    const float* q_head = q + bh_offset_in;
+    const float* k_head = k + bh_offset_in;
+    const float* v_head = v + bh_offset_in;
     float* out_head = out + bh_offset;
 
-    const float* qt = (t < T) ? (q_head + static_cast<std::size_t>(t) * C) : nullptr;
+    const float* qt = (t < T) ? (q_head + static_cast<std::size_t>(t) * ld) : nullptr;
     float scores[MAX_T];
     float maxv = -1e30f;
 
@@ -119,7 +126,7 @@ __global__ static void attention_forward_kernel_v2(float* __restrict__ out,
 
         // Cooperative coalesced load of K tile into shared memory.
         for (int r = 0; r < tile_len; r++) {
-            const float* k_src = k_head + static_cast<std::size_t>(kv_start + r) * C;
+            const float* k_src = k_head + static_cast<std::size_t>(kv_start + r) * ld;
             float* k_dst = s_tile + r * HS;
             for (int c = threadIdx.x; c < HS; c += ATTN_V2_BQ) {
                 k_dst[c] = k_src[c];
@@ -163,7 +170,7 @@ __global__ static void attention_forward_kernel_v2(float* __restrict__ out,
 
         // Cooperative coalesced load of V tile into shared memory.
         for (int r = 0; r < tile_len; r++) {
-            const float* v_src = v_head + static_cast<std::size_t>(kv_start + r) * C;
+            const float* v_src = v_head + static_cast<std::size_t>(kv_start + r) * ld;
             float* v_dst = s_tile + r * HS;
             for (int c = threadIdx.x; c < HS; c += ATTN_V2_BQ) {
                 v_dst[c] = v_src[c];
@@ -205,7 +212,7 @@ __global__ static void attention_forward_kernel_v3(float* __restrict__ out,
                                                    const float* __restrict__ q,
                                                    const float* __restrict__ k,
                                                    const float* __restrict__ v,
-                                                   int B, int T, int NH, int HS) {
+                                                   int B, int T, int NH, int HS, int ld) {
     extern __shared__ float smem[];
     float* s_K = smem;
     float* s_V = smem + ATTN_V3_BKV * HS;
@@ -220,11 +227,13 @@ __global__ static void attention_forward_kernel_v3(float* __restrict__ out,
     const int C = NH * HS;
     const float scale = rsqrtf(static_cast<float>(HS));
 
-    const std::size_t bh_offset =
+    const std::size_t bh_offset =      // output: row stride C
         static_cast<std::size_t>(b) * T * C + static_cast<std::size_t>(h) * HS;
-    const float* q_head = q + bh_offset;
-    const float* k_head = k + bh_offset;
-    const float* v_head = v + bh_offset;
+    const std::size_t bh_offset_in =   // q/k/v: row stride ld
+        static_cast<std::size_t>(b) * T * ld + static_cast<std::size_t>(h) * HS;
+    const float* q_head = q + bh_offset_in;
+    const float* k_head = k + bh_offset_in;
+    const float* v_head = v + bh_offset_in;
     float* out_head = out + bh_offset;
 
     // Load this warp's query vector Q[t] once (coalesced) into registers.
@@ -233,7 +242,7 @@ __global__ static void attention_forward_kernel_v3(float* __restrict__ out,
     #pragma unroll
     for (int i = 0; i < HS_PER_LANE; i++) {
         const int c = lane + i * WARP_SIZE;
-        q_reg[i] = (t < T && c < HS) ? q_head[static_cast<std::size_t>(t) * C + c] : 0.0f;
+        q_reg[i] = (t < T && c < HS) ? q_head[static_cast<std::size_t>(t) * ld + c] : 0.0f;
         o_reg[i] = 0.0f;
     }
 
@@ -249,7 +258,7 @@ __global__ static void attention_forward_kernel_v3(float* __restrict__ out,
         // Cooperatively load K and V tile [kv_start .. kv_start + tile_len - 1]
         // into shared memory (coalesced global reads, bank-conflict-free smem writes).
         for (int r = warp_id; r < tile_len; r += ATTN_V3_BQ) {
-            const std::size_t row_off = static_cast<std::size_t>(kv_start + r) * C;
+            const std::size_t row_off = static_cast<std::size_t>(kv_start + r) * ld;
             const float* k_src = k_head + row_off;
             const float* v_src = v_head + row_off;
             float* k_dst = s_K + r * HS;
@@ -328,10 +337,10 @@ __global__ static void attention_forward_kernel_v3(float* __restrict__ out,
 }
 
 
-// Launcher: enqueues the selected kernel version on `stream` (Phase 2).
-void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
-                        const float* d_v, const int B, const int T, const int NH, const int HS,
-                        cudaStream_t stream) {
+// Common launcher: selected kernel version, q/k/v with row stride `ld`, on `stream`.
+static void attention_launch(const int version, float* d_out, const float* d_q, const float* d_k,
+                             const float* d_v, const int ld, const int B, const int T, const int NH,
+                             const int HS, cudaStream_t stream) {
     switch (version) {
         case 1: {
             if (T > MAX_T) {
@@ -342,7 +351,7 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
             const int total = B * NH * T;
             const int block = 128;
             const int grid = (total + block - 1) / block;
-            attention_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_q, d_k, d_v, B, T, NH, HS);
+            attention_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             break;
         }
 
@@ -356,7 +365,7 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
             const dim3 grid((T + ATTN_V2_BQ - 1) / ATTN_V2_BQ, NH, B);
             const std::size_t smem_bytes = ATTN_V2_BKV * static_cast<std::size_t>(HS) * sizeof(float);
             attention_forward_kernel_v2<<<grid, block, smem_bytes, stream>>>(
-                d_out, d_q, d_k, d_v, B, T, NH, HS);
+                d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             break;
         }
 
@@ -367,16 +376,16 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
 
             if (HS <= 32) {
                 attention_forward_kernel_v3<1><<<grid, block, smem_bytes, stream>>>(
-                    d_out, d_q, d_k, d_v, B, T, NH, HS);
+                    d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             } else if (HS <= 64) {
                 attention_forward_kernel_v3<2><<<grid, block, smem_bytes, stream>>>(
-                    d_out, d_q, d_k, d_v, B, T, NH, HS);
+                    d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             } else if (HS <= 128) {
                 attention_forward_kernel_v3<4><<<grid, block, smem_bytes, stream>>>(
-                    d_out, d_q, d_k, d_v, B, T, NH, HS);
+                    d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             } else if (HS <= 256) {
                 attention_forward_kernel_v3<8><<<grid, block, smem_bytes, stream>>>(
-                    d_out, d_q, d_k, d_v, B, T, NH, HS);
+                    d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
             } else {
                 std::cerr << "attention_forward v3: HS=" << HS << " exceeds max supported 256" << std::endl;
                 std::exit(1);
@@ -391,8 +400,25 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Launcher: separate Q/K/V buffers (row stride C), enqueued on `stream` (Phase 2).
+void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
+                        const float* d_v, const int B, const int T, const int NH, const int HS,
+                        cudaStream_t stream) {
+    attention_launch(version, d_out, d_q, d_k, d_v, NH * HS, B, T, NH, HS, stream);
+}
+
 // Original launcher signature (default stream), kept for the tests and the baseline pipeline.
 void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, const int B, const int T, const int NH, const int HS) {
     attention_forward(version, d_out, d_q, d_k, d_v, B, T, NH, HS, nullptr);
+}
+
+// Phase 2: attention reading Q, K and V directly from the interleaved output of
+// the QKV projection, d_qkv = [B*T, 3*C] (Q, K, V concatenated per row), so the
+// pipeline no longer needs the three cudaMemcpy2D split copies. Q starts at
+// column 0, K at column C and V at column 2*C of each row; the row stride is 3*C.
+void attention_forward_qkv(const int version, float* d_out, const float* d_qkv,
+                           const int B, const int T, const int NH, const int HS, cudaStream_t stream) {
+    const int C = NH * HS;
+    attention_launch(version, d_out, d_qkv, d_qkv + C, d_qkv + 2 * C, 3 * C, B, T, NH, HS, stream);
 }

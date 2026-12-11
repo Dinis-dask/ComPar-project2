@@ -7,10 +7,13 @@
 //
 // This links against the kernel launcher functions declared in
 // project.h. Once you've implemented and validated your optimized kernels
-// individually, swap them in here by changing the version argument.
+// individually, swap them in here by adding a preset (see KernelVersions).
 //
-// Usage: block_forward [version] [gpu|cpu|streams|e2e] [nstreams]
-//   version  kernel version passed to every launcher (default 1)
+// Usage: block_forward [preset] [gpu|cpu|streams|e2e|graph] [nstreams]
+//   preset   combination of kernel versions to use (default 1 = all v1); each
+//            kernel can use a different version (README, Phase 2: "choosing
+//            the best version of each kernel (they need not share a number)").
+//            The table of presets is in versions_for_preset().
 //   gpu      (default) time the GPU forward pass, then check its output
 //            against the CPU reference chain (the check is not timed)
 //   cpu      time the CPU reference chain only (the baseline for speedups)
@@ -170,32 +173,88 @@ static void free_gpu_buffers(const GpuBuffers &b) {
     for (float *p: all) CUDA_CHECK(cudaFree(p));
 }
 
+// ----------------------------------------------------------------------
+// Phase 2: choosing the best version of each kernel.
+//
+// The kernels are optimized independently and do not have the same number of
+// versions, so a single version number for the whole pipeline is not enough
+// (e.g. "version 2" for every kernel fails as soon as one kernel has no v2,
+// and forces every kernel to change at the same time). A preset selects one
+// version per kernel. Each preset adds ONE optimization on top of the previous
+// one, so the contribution of every optimization to the whole forward pass can
+// be measured separately; the last preset is the best version of each kernel.
+// The SoftMax kernel is not part of the pipeline (attention computes its own
+// softmax internally), so it has no entry here.
+// ----------------------------------------------------------------------
+namespace {
+struct KernelVersions {
+    int layernorm;
+    int attention;
+    int residual;
+    int gelu;
+    bool qkv_direct;  // attention reads Q/K/V directly from the [rows, 3*C] QKV buffer (no split copies)
+};
+}
+
+static constexpr int NUM_PRESETS = 7;
+
+static KernelVersions versions_for_preset(int preset) {
+    switch (preset) {
+        //        LN  attn res gelu  qkv_direct
+        case 1: return {1, 1, 1, 1, false};  // baseline: every kernel in v1
+        case 2: return {2, 1, 1, 1, false};  // + LayerNorm v2 (one warp per row)
+        case 3: return {2, 2, 1, 1, false};  // + Attention v2 (shared-memory KV tiling)
+        case 4: return {2, 3, 1, 1, false};  // + Attention v3 (tiling + warp per query + online softmax)
+        case 5: return {2, 3, 2, 1, false};  // + Residual v2 (float4)
+        case 6: return {2, 3, 2, 2, false};  // + GELU v2 (float4) -> best version of each kernel (to confirm by measuring)
+        case 7: return {2, 3, 2, 2, true};   // + no Q/K/V split copies (attention reads the interleaved QKV buffer)
+        default:
+            std::cerr << "Unknown preset " << preset << " (valid: 1.." << NUM_PRESETS << ")" << std::endl;
+            std::exit(1);
+    }
+}
+
+static void print_preset(int preset) {
+    const KernelVersions kv = versions_for_preset(preset);
+    printf("Preset %d: layernorm=v%d attention=v%d residual=v%d gelu=v%d qkv_split=%s\n",
+           preset, kv.layernorm, kv.attention, kv.residual, kv.gelu,
+           kv.qkv_direct ? "no (attention reads the QKV buffer directly)" : "yes (3 cudaMemcpy2D)");
+}
+
 // One forward pass on the GPU. Input and weights in `d` (device
 // pointers); result left in b.resid2. Does not end with a device
 // synchronization: callers must synchronize before reading the result.
-static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
-    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+static void gpu_forward(int preset, cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
+    const KernelVersions kv = versions_for_preset(preset);
+    layernorm_forward(kv.layernorm, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
     linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
 
     // b.qkv is [ROWS, 3*C] (Q, K, V concatenated per row); attention_forward
     // expects each of Q/K/V as its own contiguous [ROWS, C] buffer, so pull
     // the three C-wide column slices out with a strided 2D device-to-device
     // copy (src pitch 3*C floats/row, dst pitch C floats/row).
-    CUDA_CHECK(cudaMemcpy2D(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-
-    attention_forward(version, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    //
+    // Phase 2 (qkv_direct): skip the copies and let attention read Q, K and V
+    // straight from b.qkv with row stride 3*C.
+    if (kv.qkv_direct) {
+        attention_forward_qkv(kv.attention, b.attn_out, b.qkv, B, T, NH, HS, nullptr);
+    }
+    else {
+        CUDA_CHECK(cudaMemcpy2D(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * C * sizeof(float),
+                                C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy2D(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * C * sizeof(float),
+                                C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy2D(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * C * sizeof(float),
+                                C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
+        attention_forward(kv.attention, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    }
     linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
-    residual_forward(version, b.resid1, d.x, b.attn_proj_out, ROWS * C);
-    layernorm_forward(version, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
+    residual_forward(kv.residual, b.resid1, d.x, b.attn_proj_out, ROWS * C);
+    layernorm_forward(kv.layernorm, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
     linear_forward_cublas(cublas, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(version, b.gelu_out, b.ffn1_out, ROWS * FFN);
+    gelu_forward(kv.gelu, b.gelu_out, b.ffn1_out, ROWS * FFN);
     linear_forward_cublas(cublas, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    residual_forward(kv.residual, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
 // ----------------------------------------------------------------------
@@ -211,31 +270,37 @@ static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, con
 // sequences is a fully independent slice of the computation: it reads and
 // writes only rows [b0*T, (b0+nb)*T) of every buffer. Slices on different
 // streams therefore need no synchronization between them.
-static void gpu_forward_range(int version, cublasHandle_t cublas, cudaStream_t stream,
+static void gpu_forward_range(int preset, cublasHandle_t cublas, cudaStream_t stream,
                               const Params &d, const GpuBuffers &b, int b0, int nb) {
+    const KernelVersions kv = versions_for_preset(preset);
     const int rows = nb * T;
     const std::size_t r0 = static_cast<std::size_t>(b0) * T;  // first row of the slice
     const std::size_t oC = r0 * C, o3C = r0 * 3 * C, oF = r0 * FFN;
 
-    layernorm_forward(version, b.ln1_out + oC, d.x + oC, d.ln1_w, d.ln1_b, rows, C, EPS, stream);
+    layernorm_forward(kv.layernorm, b.ln1_out + oC, d.x + oC, d.ln1_w, d.ln1_b, rows, C, EPS, stream);
     linear_forward_cublas(cublas, b.qkv + o3C, b.ln1_out + oC, d.qkv_w, rows, C, 3 * C);
 
-    // QKV split, now stream-ordered and asynchronous w.r.t. the host.
-    CUDA_CHECK(cudaMemcpy2DAsync(b.q + oC, C * sizeof(float), b.qkv + o3C + 0 * C, 3 * C * sizeof(float),
-                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemcpy2DAsync(b.k + oC, C * sizeof(float), b.qkv + o3C + 1 * C, 3 * C * sizeof(float),
-                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemcpy2DAsync(b.v + oC, C * sizeof(float), b.qkv + o3C + 2 * C, 3 * C * sizeof(float),
-                                 C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
-
-    attention_forward(version, b.attn_out + oC, b.q + oC, b.k + oC, b.v + oC, nb, T, NH, HS, stream);
+    if (kv.qkv_direct) {
+        // Phase 2: no split copies; attention reads the slice of the QKV buffer directly.
+        attention_forward_qkv(kv.attention, b.attn_out + oC, b.qkv + o3C, nb, T, NH, HS, stream);
+    }
+    else {
+        // QKV split, stream-ordered and asynchronous w.r.t. the host.
+        CUDA_CHECK(cudaMemcpy2DAsync(b.q + oC, C * sizeof(float), b.qkv + o3C + 0 * C, 3 * C * sizeof(float),
+                                     C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(b.k + oC, C * sizeof(float), b.qkv + o3C + 1 * C, 3 * C * sizeof(float),
+                                     C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(b.v + oC, C * sizeof(float), b.qkv + o3C + 2 * C, 3 * C * sizeof(float),
+                                     C * sizeof(float), rows, cudaMemcpyDeviceToDevice, stream));
+        attention_forward(kv.attention, b.attn_out + oC, b.q + oC, b.k + oC, b.v + oC, nb, T, NH, HS, stream);
+    }
     linear_forward_cublas(cublas, b.attn_proj_out + oC, b.attn_out + oC, d.attn_proj_w, rows, C, C);
-    residual_forward(version, b.resid1 + oC, d.x + oC, b.attn_proj_out + oC, rows * C, stream);
-    layernorm_forward(version, b.ln2_out + oC, b.resid1 + oC, d.ln2_w, d.ln2_b, rows, C, EPS, stream);
+    residual_forward(kv.residual, b.resid1 + oC, d.x + oC, b.attn_proj_out + oC, rows * C, stream);
+    layernorm_forward(kv.layernorm, b.ln2_out + oC, b.resid1 + oC, d.ln2_w, d.ln2_b, rows, C, EPS, stream);
     linear_forward_cublas(cublas, b.ffn1_out + oF, b.ln2_out + oC, d.ffn1_w, rows, C, FFN);
-    gelu_forward(version, b.gelu_out + oF, b.ffn1_out + oF, rows * FFN, stream);
+    gelu_forward(kv.gelu, b.gelu_out + oF, b.ffn1_out + oF, rows * FFN, stream);
     linear_forward_cublas(cublas, b.ffn2_out + oC, b.gelu_out + oF, d.ffn2_w, rows, FFN, C);
-    residual_forward(version, b.resid2 + oC, b.resid1 + oC, b.ffn2_out + oC, rows * C, stream);
+    residual_forward(kv.residual, b.resid2 + oC, b.resid1 + oC, b.ffn2_out + oC, rows * C, stream);
 }
 
 // A set of CUDA streams, each owning one slice of the batch.
@@ -334,7 +399,7 @@ static void run_gpu(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventSynchronize(stop));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (version %d): %.4f ms/forward pass (avg over %d)\n", version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (preset %d): %.4f ms/forward pass (avg over %d)\n", version, ms / GPU_REPS, GPU_REPS);
 
     CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
 
@@ -378,7 +443,7 @@ static void run_gpu_streams(int version, int nstreams, const Params &h, float *o
 
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU streams (version %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
+    printf("GPU streams (preset %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
            version, nstreams, ms / GPU_REPS, GPU_REPS);
 
     CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
@@ -437,7 +502,7 @@ static void run_gpu_graph(int version, int nstreams, const Params &h, float *out
 
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU graph (version %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
+    printf("GPU graph (preset %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
            version, nstreams, ms / GPU_REPS, GPU_REPS);
 
     CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
@@ -487,7 +552,7 @@ static void run_e2e(int version, int nstreams, const Params &h, float *out) {
         CUDA_CHECK(cudaDeviceSynchronize());
         auto t1 = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        printf("GPU end-to-end (version %d, synchronous, pageable memory): %.4f ms/forward pass (avg over %d)\n",
+        printf("GPU end-to-end (preset %d, synchronous, pageable memory): %.4f ms/forward pass (avg over %d)\n",
                version, ms / GPU_REPS, GPU_REPS);
         check_cublas(cublasDestroy(cublas), "cublasDestroy");
     }
@@ -523,7 +588,7 @@ static void run_e2e(int version, int nstreams, const Params &h, float *out) {
         CUDA_CHECK(cudaDeviceSynchronize());  // waits for every stream, including non-blocking ones
         auto t1 = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        printf("GPU end-to-end (version %d, pinned memory, %d stream%s): %.4f ms/forward pass (avg over %d)\n",
+        printf("GPU end-to-end (preset %d, pinned memory, %d stream%s): %.4f ms/forward pass (avg over %d)\n",
                version, nstreams, nstreams == 1 ? "" : "s", ms / GPU_REPS, GPU_REPS);
 
         std::copy_n(h_out, n_act, out);
@@ -579,7 +644,7 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [version] [gpu|cpu|streams|e2e|graph] [nstreams]" << std::endl;
+    std::cerr << "Usage: " << prog << " [preset] [gpu|cpu|streams|e2e|graph] [nstreams]" << std::endl;
     std::exit(1);
 }
 
@@ -619,6 +684,7 @@ int main(int argc, char **argv) {
         printf("CPU: %.4f ms/forward pass\n", ms);
     }
     else {
+        print_preset(version);  // also validates the preset number before any GPU work
         float *gpu_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
         if (device == "streams") run_gpu_streams(version, nstreams, h, gpu_out);
         else if (device == "e2e") run_e2e(version, nstreams, h, gpu_out);

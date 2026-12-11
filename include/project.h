@@ -81,4 +81,10 @@ void softmax_forward(int version, float* d_out, const float* d_inp, int rows, in
 void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, int B, int T, int NH, int HS, cudaStream_t stream);
 
+// Phase 2: attention reading Q, K and V directly from the interleaved [B*T, 3*C]
+// output of the QKV projection (Q, K, V concatenated per row), so the pipeline
+// does not need to split it into three separate buffers first.
+void attention_forward_qkv(int version, float* d_out, const float* d_qkv,
+                           int B, int T, int NH, int HS, cudaStream_t stream);
+
 #endif //COMPAR2627_TRANSFORMER_CUDA_H
