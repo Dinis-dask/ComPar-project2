@@ -17,6 +17,7 @@ foreach(TARGET_NAME ${TEST_TARGETS})
             ${CMAKE_SOURCE_DIR}/src/common/check_tensor.cpp
             )
     target_link_libraries(${TARGET_NAME}_test PRIVATE ${GTEST_BOTH_LIBRARIES})
+    add_test(NAME ${TARGET_NAME}_test COMMAND ${TARGET_NAME}_test)
 endforeach()
 
 
