@@ -457,17 +457,8 @@ Another problem that can occur—even with 100% theoretical occupancy—is that 
 - **Conclusion:** Slightly worse (-0.12%); as with Residual Addition, occupancy is already high enough to hide latency and block-size tuning yields no gain.
 - **New Hypothesis 2 (Memory throughput & ILP, Phase 3):** Use **128-bit vectorized `float4` loads/stores** (`v2`), cutting memory instructions by 4x and exposing instruction-level parallelism (ILP) across 4 independent `tanhf` evaluations per thread.
 
-#### Using Concurrent Grids — Why It Was Ruled Out Here
----
-- **Why not inside a single isolated kernel:** Concurrent grids (Lecture 10-12, slide 77) is meant for launching *different functions* or *independent workloads* into different streams when no single grid saturates the GPU. Splitting one isolated kernel's input into $K$ sub-grids on $K$ streams keeps the total number of thread blocks identical ($K \times (G/K) = G$), so it cannot increase GPU occupancy—it only adds $K\times$ launch overhead and fork/join synchronization cost.
-- **Alignment with Phase 2 (Streams) findings:** As shown in the Phase 2 analysis above, even at the pipeline level (`block_forward.cu` `streams` mode), this transformer block is a **linear chain of dependent ops**, so batch slicing across streams does not expose extra total parallelism (at best it can only overlap different stages if slices drift out of lockstep, while shrinking each GEMM/kernel grid and adding launch overhead).
-- **Where streams & concurrency DO pay off for this pipeline:**
-  1. **Overlapping host<->device transfers with compute** (`block_forward e2e` with pinned memory + `cudaMemcpyAsync`), where DMA copy engines run concurrently with SM compute.
-  2. **Reducing launch overhead with CUDA Graphs** (`block_forward graph`), which becomes especially relevant once Phase 3 shrinks kernels to ~6 us.
-  3. **Pipeline-level structural optimizations** (kernel fusion such as Residual + LayerNorm, removing the `cudaMemcpy2D` QKV split copies, and buffer reuse) rather than splitting grids across streams.
-
-
 #### Optimizing the Pipeline
 ---
 Using the best kernels let's optimize the block forward pipeline.
-Current Status: Everything is due.
+Current Status: Analysis is due.
+CPU Pipeline Baseline Result: 268.0361 ms/forward pass
