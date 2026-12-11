@@ -85,6 +85,74 @@ __global__ static void softmax_forward_kernel_v2(float* out, const float* inp, i
         if (i < per_lane) y[lane + i * WARP_SIZE] = v[i] / sum;
 }
 
+// ---------------------------------------------------------------------------
+// Softmax v3: v2 + ONLINE normalizer (assignment Section 3.3; Milakov &
+// Gimelshein, "Online normalizer calculation for softmax", arXiv:1805.02867).
+//
+// v2 needs two dependent warp reductions: first the row max, and only then the
+// exponentials and the sum of exponentials. The online normalizer computes the
+// max m and the normalizer d = sum(exp(x - m)) TOGETHER: partial results
+// (m1, d1) and (m2, d2) of two parts of the row are merged with
+//     m = max(m1, m2),  d = d1 * exp(m1 - m) + d2 * exp(m2 - m)
+// (the paper's parallel formulation, Section 3.1). So:
+//  1. each lane computes (m, d) for its own C/32 values (in registers);
+//  2. ONE warp reduction merges the 32 (m, d) pairs with the rule above;
+//  3. each lane rescales its exponentials once: y = e * exp(m_lane - m) / d.
+// Same memory traffic as v2 (row read once, written once); what changes is the
+// reduction: one dependency chain instead of two.
+// Requires C % 32 == 0 and C <= 32 * SM_V2_MAX_PER_LANE.
+// ---------------------------------------------------------------------------
+__global__ static void softmax_forward_kernel_v3(float* out, const float* inp, int rows, int C) {
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + threadIdx.x / WARP_SIZE;  // one warp per row
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (row >= rows) return;      // the whole warp leaves together (shuffles stay safe)
+
+    const float* x = inp + static_cast<std::size_t>(row) * C;
+    float* y = out + static_cast<std::size_t>(row) * C;
+    const int per_lane = C / WARP_SIZE;
+
+    // 1. single coalesced read of the row into registers
+    float v[SM_V2_MAX_PER_LANE];
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++)
+        v[i] = (i < per_lane) ? x[lane + i * WARP_SIZE] : -3.402823466e+38f;  // -FLT_MAX
+
+    // 2. lane-local (m, d): max of this lane's values and sum of exp(v - m)
+    float m_lane = -3.402823466e+38f;
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++)
+        if (i < per_lane) m_lane = fmaxf(m_lane, v[i]);
+    float d = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++) {
+        if (i < per_lane) {
+            v[i] = expf(v[i] - m_lane);   // exponentials relative to the LANE max
+            d += v[i];
+        }
+    }
+
+    // 3. one warp reduction of the (m, d) pairs (online normalizer merge rule).
+    //    Only the pair with the smaller max needs rescaling, so one expf per step.
+    float m = m_lane;
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float m_other = __shfl_xor_sync(FULL_WARP_MASK, m, offset);
+        const float d_other = __shfl_xor_sync(FULL_WARP_MASK, d, offset);
+        const float m_new = fmaxf(m, m_other);
+        const float scale = expf(fminf(m, m_other) - m_new);  // exp(smaller max - larger max)
+        d = (m >= m_other) ? d + d_other * scale : d * scale + d_other;
+        m = m_new;
+    }
+    // every lane now holds the row max m and the normalizer d
+
+    // 4. rescale this lane's exponentials from the lane max to the row max,
+    //    normalize, and write the row once (coalesced)
+    const float factor = expf(m_lane - m) / d;
+    #pragma unroll
+    for (int i = 0; i < SM_V2_MAX_PER_LANE; i++)
+        if (i < per_lane) y[lane + i * WARP_SIZE] = v[i] * factor;
+}
+
 // Launcher: enqueues the selected kernel version on `stream` (Phase 2).
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C,
                      cudaStream_t stream) {
@@ -106,6 +174,19 @@ void softmax_forward(const int version, float* d_out, const float* d_inp, const 
             const int rows_per_block = block / WARP_SIZE;
             const int grid = (rows + rows_per_block - 1) / rows_per_block;
             softmax_forward_kernel_v2<<<grid, block, 0, stream>>>(d_out, d_inp, rows, C);
+            break;
+        }
+
+        case 3: {
+            if (C % WARP_SIZE != 0 || C > WARP_SIZE * SM_V2_MAX_PER_LANE) {
+                std::cerr << "softmax_forward v3: C must be a multiple of 32 and <= "
+                          << WARP_SIZE * SM_V2_MAX_PER_LANE << std::endl;
+                std::exit(1);
+            }
+            const int block = SM_V2_BLOCK;          // same launch configuration as v2
+            const int rows_per_block = block / WARP_SIZE;
+            const int grid = (rows + rows_per_block - 1) / rows_per_block;
+            softmax_forward_kernel_v3<<<grid, block, 0, stream>>>(d_out, d_inp, rows, C);
             break;
         }
 

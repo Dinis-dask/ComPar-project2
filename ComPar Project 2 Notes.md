@@ -84,12 +84,61 @@ TODO
 ---
 ##### LayerNorm & SoftMax Optimization: One WARP per row, row kept in registers
 Version: v2
+
+**Otimização 1: uma warp por linha**
+
+Em vez de uma thread tratar uma linha inteira sozinha, uma warp (32 threads) trata de cada linha. Cada bloco tem 256 threads, ou seja, 8 warps, e trata de 8 linhas. A grid passa de 8 para 128 blocos no LayerNorm e de 32 para 512 no Softmax, por isso todos os SMs passam a ter trabalho (na v1 só 8 e 32 dos 48 SMs trabalhavam).
+
+Cada thread da warp trata das colunas `lane`, `lane + 32`, `lane + 64`, e assim por diante. Em cada leitura, as 32 threads leem 32 floats seguidos da mesma linha, por isso as leituras e escritas passam a ser coalescidas. Cada thread guarda os seus valores em registos: 8 no LayerNorm (256 / 32) e 4 no Softmax (128 / 32). Assim, cada linha é lida da memória global uma só vez, em vez de três.
+
+A média e a variância (no Softmax, o máximo e a soma das exponenciais) são calculadas com uma redução por warp usando `__shfl_xor_sync`: as threads trocam valores diretamente entre registos, sem shared memory e sem `__syncthreads()`.
+
+O que esperamos:
+Que o Waves per SM e a ocupação subam e que o L1 Throughput desça.
+
+Profiling setup: Nsight Compute (basic section set), RTX 5070, test sizes B=8, T=128 (LayerNorm: 1024 rows x C=256; SoftMax: B*NH*T = 4096 rows x C=128). Values are means over all profiled launches (101 for LayerNorm, 51 for SoftMax); launch-to-launch variation is small.
+
 Motivation based on profiling:
-TODO
+The v1 kernels use one thread per row, which caused three problems:
+1. **Grid far too small.** LayerNorm launched 8 blocks and SoftMax 32 blocks of 128 threads for 48 SMs (Waves Per SM 0.01 and 0.06). Achieved occupancy was ~8% (4 active warps per SM, i.e. a single block) despite 100% theoretical occupancy, and in LayerNorm the SMs were active only ~16% of the kernel time (most SMs had no block at all).
+2. **Uncoalesced accesses.** The 32 threads of a warp read 32 different rows, C floats apart, so every warp-wide load touched 32 cache lines. On the few active SMs the L1 was the bottleneck: L1/TEX throughput 84% (LayerNorm) and 83% (SoftMax) while compute throughput was only 1.3% and 3.8%.
+3. **Each row read three times** from memory (mean, variance, normalize / max, exp+sum, normalize).
+
+Optimization (v2):
+- One warp (32 lanes) per row; 256-thread blocks = 8 rows per block -> LayerNorm 128 blocks, SoftMax 512 blocks.
+- Lane l handles columns l, l+32, l+64, ...: every warp-wide access reads/writes 32 consecutive floats (128 B) -> coalesced.
+- Each lane keeps its C/32 values in registers (8 for LayerNorm, 4 for SoftMax), so the row is read from global memory once and written once (thread coarsening).
+- Mean/variance (LayerNorm) and max/sum of exponentials (SoftMax) are computed with warp-shuffle reductions (`__shfl_xor_sync`): no shared memory and no `__syncthreads()`. The generated device code has no local-memory accesses (no register spilling).
+- References: assignment Section 3.3 (warp-shuffle reductions); Lecture 10-12 (Warp-Level Primitives, Thread Coarsening); NVIDIA blog "Using CUDA Warp-Level Primitives"; Optimization Example kernel #5 (no barriers needed inside a warp).
+- Note: SoftMax v2 is not yet the online (single-pass) softmax suggested in the assignment: max and sum are still two separate reductions. However, the goal stated there (avoid a second read of the input row) is already met, because the row is kept in registers.
+
 Results based on profiling:
-TODO
+
+| Metric | LayerNorm v1 | LayerNorm v2 | SoftMax v1 | SoftMax v2 |
+|---|---|---|---|---|
+| Duration [us] | 70.03 | **6.16** | 45.62 | **6.12** |
+| Speedup vs v1 | 1.0x | **11.4x** | 1.0x | **7.5x** |
+| Grid x Block | 8 x 128 | 128 x 256 | 32 x 128 | 512 x 256 |
+| Waves Per SM | 0.01 | 0.44 | 0.06 | 1.78 |
+| Achieved Occupancy [%] | 8.3 | 44.2 | 8.2 | 76.0 |
+| Achieved Active Warps per SM | 4.0 | 21.2 | 4.0 | 36.5 |
+| L1/TEX Cache Throughput [%] | 84.4 | 17.9 | 82.9 | 41.7 |
+| DRAM Throughput [%] | 3.3 | 27.6 | 9.8 | 53.8 |
+| Compute (SM) Throughput [%] | 1.3 | 13.1 | 3.8 | 31.1 |
+| Registers per thread | 40 | 26 | 40 | 28 |
+
+Both v2 kernels pass the correctness test against the CPU reference.
+
+Observations:
+- All three problems were removed: the grid now spreads over all SMs, the L1 is no longer saturated (accesses are coalesced), and DRAM became the most used resource.
+- Effective ("logical") bandwidth: LayerNorm moves 2.1 MB in 6.16 us = ~340 GB/s; SoftMax moves 4.2 MB in 6.12 us = ~685 GB/s, which is above the 672 GB/s DRAM peak of the RTX 5070. This is possible because the output writes are absorbed by the 48 MB L2 cache and only reach DRAM after the kernel ends, so during the kernel DRAM serves mainly the reads (53.8% of 672 GB/s x 6.12 us = ~2.2 MB, i.e. the input). DRAM Throughput [%] is therefore the more reliable metric here.
+- LayerNorm does not fill the GPU: 1024 rows = 1024 warps, while the GPU can hold 2304 resident warps (48 SMs x 48), hence 0.44 waves and at most ~44% occupancy. Its 128 blocks also divide unevenly over 48 SMs (2 or 3 blocks per SM), so the kernel time is set by the SMs with 3 blocks. This explains why LayerNorm uses DRAM less efficiently (27.6%) than SoftMax (53.8%).
+- The kernels are now very short (~6 us, ~14k cycles), so fixed costs (warps ramping up, the tail of the last warps) have a large relative weight. Lower bound for reading the input at the DRAM peak: ~1.6 us (LayerNorm) and ~3.1 us (SoftMax).
+
 Summary and conclusion:
-TODO
+Mapping one warp to each row turned both kernels from latency-bound, badly parallelised kernels into memory-bound kernels that use a large fraction of the memory system: 11.4x faster for LayerNorm and 7.5x for SoftMax. The remaining gap is mostly due to (i) LayerNorm exposing only 1024 warps (0.44 waves) and (ii) the fixed per-kernel cost becoming significant at ~6 us.
+Next steps: (1) block-size sweep for v2 (64/128/256/512 threads) to balance the work across the 48 SMs; (2) SoftMax v3 with online softmax (one combined max+sum reduction; small gain expected, since v2 already reads the row once); (3) LayerNorm v3 with float4 loads; (4) at pipeline level (Phase 2), since these kernels now take ~6 us, launch overhead matters: kernel fusion (residual + LayerNorm) and CUDA Graphs.
+TODO: re-profile v1 and v2 with `--set full` to add Global Load Sectors/Request (direct evidence of coalescing) and the warp stall reasons.
 
 #### Optimizing GPU Occupancy
 ---
