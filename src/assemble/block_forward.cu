@@ -27,6 +27,9 @@
 //            `nstreams` >= 1 uses pinned memory + cudaMemcpyAsync with the
 //            batch split into `nstreams` slices, so the transfers of one slice
 //            overlap the computation of the others. Default: 4.
+//   graph    captures the multi-stream fork/join DAG (`nstreams` streams)
+//            into a CUDA Graph once and replays it with cudaGraphLaunch,
+//            eliminating per-op CPU/driver launch overhead (Lec 10-12, p. 30).
 //   Every GPU mode checks its output against the CPU reference chain.
 
 #include <algorithm>
@@ -387,6 +390,66 @@ static void run_gpu_streams(int version, int nstreams, const Params &h, float *o
     free_device_params(d);
 }
 
+// Captures the multi-stream fork/join DAG into a CUDA Graph once, then replays
+// it GPU_REPS times with cudaGraphLaunch (eliminating per-kernel CPU overhead).
+static void run_gpu_graph(int version, int nstreams, const Params &h, float *out) {
+    Params d = upload_params(h);
+    GpuBuffers b = make_gpu_buffers();
+    StreamSet s = make_stream_set(nstreams);
+
+    // Warm-up (untimed): absorbs cuBLAS initialization before stream capture.
+    enqueue_forward_streams(version, s, d, b);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cudaEvent_t fork_ev;
+    CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming));
+
+    cudaGraph_t graph;
+    cudaGraphExec_t graph_exec;
+    CUDA_CHECK(cudaStreamBeginCapture(s.streams[0], cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaEventRecord(fork_ev, s.streams[0]));
+    for (int i = 1; i < nstreams; i++) {
+        CUDA_CHECK(cudaStreamWaitEvent(s.streams[i], fork_ev, 0));
+    }
+    enqueue_forward_streams(version, s, d, b);
+    for (int i = 1; i < nstreams; i++) {
+        CUDA_CHECK(cudaEventRecord(s.done[i], s.streams[i]));
+        CUDA_CHECK(cudaStreamWaitEvent(s.streams[0], s.done[i], 0));
+    }
+    CUDA_CHECK(cudaStreamEndCapture(s.streams[0], &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, 0));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaEventDestroy(fork_ev));
+
+    // Untimed graph warm-up.
+    CUDA_CHECK(cudaGraphLaunch(graph_exec, s.streams[0]));
+    CUDA_CHECK(cudaStreamSynchronize(s.streams[0]));
+
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventRecord(start, s.streams[0]));
+    for (int r = 0; r < GPU_REPS; r++) {
+        CUDA_CHECK(cudaGraphLaunch(graph_exec, s.streams[0]));
+    }
+    CUDA_CHECK(cudaEventRecord(stop, s.streams[0]));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+
+    float ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    printf("GPU graph (version %d, %d streams): %.4f ms/forward pass (avg over %d)\n",
+           version, nstreams, ms / GPU_REPS, GPU_REPS);
+
+    CUDA_CHECK(cudaMemcpy(out, b.resid2, static_cast<std::size_t>(ROWS) * C * sizeof(float), cudaMemcpyDeviceToHost));
+
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+    CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+    free_stream_set(s);
+    free_gpu_buffers(b);
+    free_device_params(d);
+}
+
 // End-to-end time of one inference call, INCLUDING moving the activations:
 // input x host->device before the forward pass and output device->host after.
 // The weights are uploaded once beforehand and stay resident on the device
@@ -436,11 +499,19 @@ static void run_e2e(int version, int nstreams, const Params &h, float *out) {
         StreamSet s = make_stream_set(nstreams);
 
         auto one_pass = [&]() {
+            // Breadth-first submission: enqueue all H2D copies, then compute,
+            // then D2H copies so transfers and kernels overlap across streams.
             for (int i = 0; i < nstreams; i++) {
                 const std::size_t off = static_cast<std::size_t>(s.b0[i]) * T * C;
                 const std::size_t bytes = static_cast<std::size_t>(s.nb[i]) * T * C * sizeof(float);
                 CUDA_CHECK(cudaMemcpyAsync(d.x + off, h_x + off, bytes, cudaMemcpyHostToDevice, s.streams[i]));
+            }
+            for (int i = 0; i < nstreams; i++) {
                 gpu_forward_range(version, s.cublas[i], s.streams[i], d, b, s.b0[i], s.nb[i]);
+            }
+            for (int i = 0; i < nstreams; i++) {
+                const std::size_t off = static_cast<std::size_t>(s.b0[i]) * T * C;
+                const std::size_t bytes = static_cast<std::size_t>(s.nb[i]) * T * C * sizeof(float);
                 CUDA_CHECK(cudaMemcpyAsync(h_out + off, b.resid2 + off, bytes, cudaMemcpyDeviceToHost, s.streams[i]));
             }
         };
@@ -508,7 +579,7 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [version] [gpu|cpu|streams|e2e] [nstreams]" << std::endl;
+    std::cerr << "Usage: " << prog << " [version] [gpu|cpu|streams|e2e|graph] [nstreams]" << std::endl;
     std::exit(1);
 }
 
@@ -517,13 +588,15 @@ int main(int argc, char **argv) {
     const int version = (argc > 1) ? std::stoi(argv[1]) : 1;
     std::string device = (argc > 2) ? argv[2] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
-    if (device != "gpu" && device != "cpu" && device != "streams" && device != "e2e") usage(argv[0]);
+    if (device != "gpu" && device != "cpu" && device != "streams" && device != "e2e" && device != "graph") {
+        usage(argv[0]);
+    }
 
     // Number of streams (Phase 2 modes only). Each stream needs at least one
     // sequence, so there can be at most B of them.
     int nstreams = 4;
     if (argc > 3) {
-        if (device != "streams" && device != "e2e") usage(argv[0]);
+        if (device != "streams" && device != "e2e" && device != "graph") usage(argv[0]);
         nstreams = std::stoi(argv[3]);
     }
     const int min_streams = (device == "e2e") ? 0 : 1;
@@ -549,6 +622,7 @@ int main(int argc, char **argv) {
         float *gpu_out = host_alloc(static_cast<std::size_t>(ROWS) * C);
         if (device == "streams") run_gpu_streams(version, nstreams, h, gpu_out);
         else if (device == "e2e") run_e2e(version, nstreams, h, gpu_out);
+        else if (device == "graph") run_gpu_graph(version, nstreams, h, gpu_out);
         else run_gpu(version, h, gpu_out);
 
         // Correctness check against the CPU reference (untimed).
