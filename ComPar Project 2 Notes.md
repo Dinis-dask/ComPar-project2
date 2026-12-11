@@ -270,7 +270,7 @@ Another problem that can occur—even with 100% theoretical occupancy—is that 
 2. If it does not, diagnose *why*:
    - If the kernel exposes too few blocks/warps (low grid parallelism), **change the parallelization granularity** (e.g. 1 thread/row -> 1 warp/row, 1 thread/query -> 1 warp/query + tiling) so a single grid genuinely saturates the SMs.
    - If the kernel already achieves high occupancy (~75–82%) and is memory-bandwidth bound (Residual, GELU), focus on **memory efficiency per thread** (e.g. 128-bit `float4` vectorized loads/stores) rather than block-size tuning alone.
-   - Where a single operation still cannot saturate the GPU on its own (e.g. LayerNorm at 0.44 waves/SM or short pipeline stages), apply **Concurrent Grids** (Lecture 10-12, slide 77) at the **pipeline level**—launching independent batch slices or different operations onto separate non-blocking streams—rather than splitting one isolated kernel's input into smaller grids (which keeps total block count unchanged and only adds launch/sync overhead).
+   - Where a single operation still cannot saturate the GPU on its own (e.g. LayerNorm `v2` at 0.44 waves/SM), **Concurrent Grids** (Lecture 10-12, slide 77) only helps when there is *genuinely different* independent work to overlap—as confirmed by our Phase 2 stream analysis above, splitting a single kernel or a linear chain of dependent ops into batch slices does not add total parallelism. For this linear transformer block, the real pipeline-level levers are **kernel fusion** (e.g. Residual + LayerNorm), **CUDA Graphs** (to cut launch overhead on ~6 us kernels), and **streams for H2D/D2H transfer overlap** (`e2e` mode).
 
 #### Baseline Operation Bottlenecks (Profiling -> Hypothesis -> Test):
 ---
@@ -291,7 +291,7 @@ Another problem that can occur—even with 100% theoretical occupancy—is that 
   - Achieved Occupancy [%]: `8.24` (3.96 active warps/SM)
 - **Hypothesis & Conclusion:** Same root cause as Attention `v1`: 1 thread/row produces only 32 blocks for 48 SMs and uncoalesced strided reads across rows (L1/TEX throughput 82.9%). Block-size tuning alone cannot fix the underlying parallelism deficit.
 - **New Hypothesis (Parallelization granularity, Phase 3):** Map **1 warp per row** with the row kept in registers and warp-shuffle reductions (`v2`), then combine max+sum into an **online normalizer** (`v3`).
-- **Test Result (`v2` profiled above):** Grid expands 32 -> 512 blocks (1.78 waves/SM), achieved occupancy jumps **8.2% -> 76.0%**, and duration drops **45.62 us -> 6.12 us (7.5x speedup)**.
+- **Test Result (`v2` & `v3` profiled above):** With `v2`, the grid expands 32 -> 512 blocks (1.78 waves/SM), achieved occupancy jumps **8.2% -> 76.0%**, and duration drops **45.62 us -> 6.12 us (7.5x speedup)**. Testing `v3` (online normalizer) yields **6.10 us** (no measurable gain over `v2`, since `v2` already keeps the row in registers and avoids a second global-memory read).
 
 ##### Layer Normalization
 - **Baseline Profiling (`v1`, 1 thread/row, 128 threads/block; 8 blocks for 48 SMs):**
@@ -299,7 +299,7 @@ Another problem that can occur—even with 100% theoretical occupancy—is that 
   - Achieved Occupancy [%]: `8.32` (3.99 active warps/SM)
 - **Hypothesis & Conclusion:** Same root cause as SoftMax `v1`, even more severe: 1024 rows / 128 threads = only 8 blocks, leaving 40 of 48 SMs completely idle.
 - **New Hypothesis (Parallelization granularity, Phase 3):** Map **1 warp per row** with the row kept in registers and warp-shuffle reductions (`v2`).
-- **Test Result (`v2` profiled above):** Grid expands 8 -> 128 blocks (0.44 waves/SM), achieved occupancy jumps **8.3% -> 44.2%**, and duration drops **70.03 us -> 6.16 us (11.4x speedup)**. Because `rows = 1024` exposes at most 1024 warps (vs. 2304 resident warp slots on 48 SMs), a single LayerNorm call still cannot fully fill the GPU—making it a prime candidate to overlap with *other* work at the pipeline level (Concurrent Grids / streams) or fuse with Residual Add.
+- **Test Result (`v2` profiled above):** Grid expands 8 -> 128 blocks (0.44 waves/SM), achieved occupancy jumps **8.3% -> 44.2%**, and duration drops **70.03 us -> 6.16 us (11.4x speedup)**. Because `rows = 1024` exposes at most 1024 warps (vs. 2304 resident warp slots on 48 SMs), a single LayerNorm call still cannot fully fill the GPU—making it a prime candidate for **kernel fusion** (Residual + LayerNorm) and **CUDA Graphs** at the pipeline level.
 
 ##### Residual Addition
 - **Notes:** Element-wise, no synchronization needed; strictly memory-bandwidth bound (2 reads + 1 write per float).
@@ -325,11 +325,14 @@ Another problem that can occur—even with 100% theoretical occupancy—is that 
 - **Conclusion:** Slightly worse (-0.12%); as with Residual Addition, occupancy is already high enough to hide latency and block-size tuning yields no gain.
 - **New Hypothesis 2 (Memory throughput & ILP, Phase 3):** Use **128-bit vectorized `float4` loads/stores** (`v2`), cutting memory instructions by 4x and exposing instruction-level parallelism (ILP) across 4 independent `tanhf` evaluations per thread.
 
-#### Using Concurrent Grids (Pipeline Level, not Single-Kernel Level)
+#### Using Concurrent Grids — Why It Was Ruled Out Here
 ---
 - **Why NOT inside a single isolated kernel:** Concurrent grids (Lecture 10-12, slide 77) is meant for launching *different functions* or *independent workloads* into different streams when no single grid saturates the GPU. Splitting one isolated kernel's input into $K$ sub-grids on $K$ streams keeps the total number of thread blocks identical ($K \times (G/K) = G$), so it cannot increase GPU occupancy—it only adds $K\times$ launch overhead and fork/join synchronization cost.
-- **Where it DOES apply (Phase 2 & Pipeline Optimization):** At the transformer-block pipeline level (`block_forward.cu` in `streams` and `graph` modes), splitting the batch across multiple non-blocking CUDA streams lets independent batch slices execute *different* pipeline stages concurrently (e.g., overlapping under-full kernels like LayerNorm or `cudaMemcpy2DAsync` QKV splits on one stream with cuBLAS GEMMs or Attention on other streams), and pairing this with CUDA Graphs removes the CPU launch overhead.
-- Current Status: Pipeline `streams`, `e2e`, and `graph` modes implemented in `block_forward.cu`; profiling analysis with the optimized `v2`/`v3` kernels is next.
+- **Alignment with Phase 2 (Streams) findings:** As shown in the Phase 2 analysis above, even at the pipeline level (`block_forward.cu` `streams` mode), this transformer block is a **linear chain of dependent ops**, so batch slicing across streams does not expose extra total parallelism (at best it can only overlap different stages if slices drift out of lockstep, while shrinking each GEMM/kernel grid and adding launch overhead).
+- **Where streams & concurrency DO pay off for this pipeline:**
+  1. **Overlapping host<->device transfers with compute** (`block_forward e2e` with pinned memory + `cudaMemcpyAsync`), where DMA copy engines run concurrently with SM compute.
+  2. **Reducing launch overhead with CUDA Graphs** (`block_forward graph`), which becomes especially relevant once Phase 3 shrinks kernels to ~6 us.
+  3. **Pipeline-level structural optimizations** (kernel fusion such as Residual + LayerNorm, removing the `cudaMemcpy2D` QKV split copies, and buffer reuse) rather than splitting grids across streams.
 
 
 #### Optimizing the Pipeline
