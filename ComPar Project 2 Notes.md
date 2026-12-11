@@ -85,16 +85,14 @@ TODO
 ##### LayerNorm & SoftMax Optimization: One WARP per row, row kept in registers
 Version: v2
 
-**Otimização 1: uma warp por linha**
+Instead of a single thread processing an entire line on its own, a warp (32 threads) processes each line. Each block has 256 threads—that is, 8 warps—and processes 8 lines. The grid expands from 8 to 128 blocks in LayerNorm and from 32 to 512 in Softmax, so all SMs now have work to do (in v1, only 8 and 32 of the 48 SMs were active).
 
-Em vez de uma thread tratar uma linha inteira sozinha, uma warp (32 threads) trata de cada linha. Cada bloco tem 256 threads, ou seja, 8 warps, e trata de 8 linhas. A grid passa de 8 para 128 blocos no LayerNorm e de 32 para 512 no Softmax, por isso todos os SMs passam a ter trabalho (na v1 só 8 e 32 dos 48 SMs trabalhavam).
+Each thread in the warp processes the columns `lane`, `lane + 32`, `lane + 64`, and so on. On each read, the 32 threads read 32 floats in a row from the same row, so the reads and writes are now coalesced. Each thread stores its values in registers: 8 in LayerNorm (256 / 32) and 4 in Softmax (128 / 32). Thus, each row is read from global memory only once, instead of three times.
 
-Cada thread da warp trata das colunas `lane`, `lane + 32`, `lane + 64`, e assim por diante. Em cada leitura, as 32 threads leem 32 floats seguidos da mesma linha, por isso as leituras e escritas passam a ser coalescidas. Cada thread guarda os seus valores em registos: 8 no LayerNorm (256 / 32) e 4 no Softmax (128 / 32). Assim, cada linha é lida da memória global uma só vez, em vez de três.
+The mean and variance (in Softmax, the maximum and the sum of the exponentials) are calculated with a reduction per warp using `__shfl_xor_sync`: the threads exchange values directly between registers, without shared memory and without `__syncthreads()`.
 
-A média e a variância (no Softmax, o máximo e a soma das exponenciais) são calculadas com uma redução por warp usando `__shfl_xor_sync`: as threads trocam valores diretamente entre registos, sem shared memory e sem `__syncthreads()`.
-
-O que esperamos:
-Que o Waves per SM e a ocupação subam e que o L1 Throughput desça.
+What do we expect:
+We expect Waves per SM and utilization to rise and L1 throughput to fall.
 
 Profiling setup: Nsight Compute (basic section set), RTX 5070, test sizes B=8, T=128 (LayerNorm: 1024 rows x C=256; SoftMax: B*NH*T = 4096 rows x C=128). Values are means over all profiled launches (101 for LayerNorm, 51 for SoftMax); launch-to-launch variation is small.
 
@@ -114,18 +112,18 @@ Optimization (v2):
 
 Results based on profiling:
 
-| Metric | LayerNorm v1 | LayerNorm v2 | SoftMax v1 | SoftMax v2 |
-|---|---|---|---|---|
-| Duration [us] | 70.03 | **6.16** | 45.62 | **6.12** |
-| Speedup vs v1 | 1.0x | **11.4x** | 1.0x | **7.5x** |
-| Grid x Block | 8 x 128 | 128 x 256 | 32 x 128 | 512 x 256 |
-| Waves Per SM | 0.01 | 0.44 | 0.06 | 1.78 |
-| Achieved Occupancy [%] | 8.3 | 44.2 | 8.2 | 76.0 |
-| Achieved Active Warps per SM | 4.0 | 21.2 | 4.0 | 36.5 |
-| L1/TEX Cache Throughput [%] | 84.4 | 17.9 | 82.9 | 41.7 |
-| DRAM Throughput [%] | 3.3 | 27.6 | 9.8 | 53.8 |
-| Compute (SM) Throughput [%] | 1.3 | 13.1 | 3.8 | 31.1 |
-| Registers per thread | 40 | 26 | 40 | 28 |
+| Metric                       | LayerNorm v1 | LayerNorm v2 | SoftMax v1 | SoftMax v2 |
+| ---------------------------- | ------------ | ------------ | ---------- | ---------- |
+| Duration [us]                | 70.03        | **6.16**     | 45.62      | **6.12**   |
+| Speedup vs v1                | 1.0x         | **11.4x**    | 1.0x       | **7.5x**   |
+| Grid x Block                 | 8 x 128      | 128 x 256    | 32 x 128   | 512 x 256  |
+| Waves Per SM                 | 0.01         | 0.44         | 0.06       | 1.78       |
+| Achieved Occupancy [%]       | 8.3          | 44.2         | 8.2        | 76.0       |
+| Achieved Active Warps per SM | 4.0          | 21.2         | 4.0        | 36.5       |
+| L1/TEX Cache Throughput [%]  | 84.4         | 17.9         | 82.9       | 41.7       |
+| DRAM Throughput [%]          | 3.3          | 27.6         | 9.8        | 53.8       |
+| Compute (SM) Throughput [%]  | 1.3          | 13.1         | 3.8        | 31.1       |
+| Registers per thread         | 40           | 26           | 40         | 28         |
 
 Both v2 kernels pass the correctness test against the CPU reference.
 
@@ -137,8 +135,13 @@ Observations:
 
 Summary and conclusion:
 Mapping one warp to each row turned both kernels from latency-bound, badly parallelised kernels into memory-bound kernels that use a large fraction of the memory system: 11.4x faster for LayerNorm and 7.5x for SoftMax. The remaining gap is mostly due to (i) LayerNorm exposing only 1024 warps (0.44 waves) and (ii) the fixed per-kernel cost becoming significant at ~6 us.
-Next steps: (1) block-size sweep for v2 (64/128/256/512 threads) to balance the work across the 48 SMs; (2) SoftMax v3 with online softmax (one combined max+sum reduction; small gain expected, since v2 already reads the row once); (3) LayerNorm v3 with float4 loads; (4) at pipeline level (Phase 2), since these kernels now take ~6 us, launch overhead matters: kernel fusion (residual + LayerNorm) and CUDA Graphs.
-TODO: re-profile v1 and v2 with `--set full` to add Global Load Sectors/Request (direct evidence of coalescing) and the warp stall reasons.
+
+Next Steps: (1) block-size sweep for v2 (64/128/256/512 threads) to balance the work across the 48 SMs; (2) SoftMax v3 with online softmax (one combined max+sum reduction; small gain expected, since v2 already reads the row once);
+Future Work: (1) LayerNorm v3 with float4 loads; (2) at pipeline level (Phase 2), since these kernels now take ~6 us, launch overhead matters: kernel fusion (residual + LayerNorm) and CUDA Graphs.
+
+##### SoftMax Optimization: Online Normalizer
+Version: v3
+TODO
 
 #### Optimizing GPU Occupancy
 ---
@@ -276,4 +279,10 @@ This time we also observe a decrease in achieved occupancy here, therefore block
 
 #### Using Concurrent Grids
 ---
+Current Status: Everything is due.
+
+
+#### Optimizing the Pipeline
+---
+Using the best kernels let's optimize the block forward pipeline.
 Current Status: Everything is due.
