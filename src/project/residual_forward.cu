@@ -56,17 +56,16 @@ __global__ static void residual_forward_kernel_v2(float* __restrict__ out,
 void residual_forward(const int version, float* d_out, const float* d_a, const float* d_b, const int N,
                       cudaStream_t stream) {
     if (N <= 0) return;
+    constexpr int block = 256;
 
     switch (version) {
         case 1: {
-            constexpr int block = 128; // TODO: test with other values
             const int grid = (N + block - 1) / block;
             residual_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_a, d_b, N);
             break;
         }
 
         case 2: {
-            constexpr int block = 256;
             const bool aligned =
                 (reinterpret_cast<std::uintptr_t>(d_out) % alignof(float4) == 0) &&
                 (reinterpret_cast<std::uintptr_t>(d_a) % alignof(float4) == 0) &&

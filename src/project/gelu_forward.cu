@@ -69,7 +69,7 @@ void gelu_forward(const int version, float* d_out, const float* d_inp, const int
 
     switch (version) {
         case 1: {
-            constexpr int block = 256; // TODO: test with other values
+            constexpr int block = 256;
             const int grid = (N + block - 1) / block;
             gelu_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_inp, N);
             break;
