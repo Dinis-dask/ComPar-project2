@@ -161,3 +161,14 @@ TEST(LayernormForward, V1Streams) {
     constexpr int nstreams = 4;
     layernorm_forward_streams_test(version, nstreams);
 }
+
+TEST(LayernormForward, V2) {
+    constexpr auto version = 2;
+    layernorm_forward_test(version);
+}
+
+TEST(LayernormForward, V2Streams) {
+    constexpr auto version = 2;
+    constexpr int nstreams = 4;
+    layernorm_forward_streams_test(version, nstreams);
+}

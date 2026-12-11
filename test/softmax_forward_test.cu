@@ -142,3 +142,13 @@ TEST(SoftmaxForward, V1Streams) {
     softmax_forward_streams_test(version, nstreams);
 }
 
+TEST(SoftmaxForward, V2) {
+    constexpr auto version = 2;
+    softmax_forward_test(version);
+}
+
+TEST(SoftmaxForward, V2Streams) {
+    constexpr auto version = 2;
+    constexpr int nstreams = 4;
+    softmax_forward_streams_test(version, nstreams);
+}
