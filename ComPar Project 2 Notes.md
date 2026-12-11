@@ -69,14 +69,54 @@ Key Terms
 
 ###  Phase 2: asynchronous operations and CUDA streams
 ---
-Current Status: Implementation is done and profiling results have been collected, analysis is due.
+Current Status: Implementation done. Per-kernel profiling (Nsight Compute, V1Streams tests) analysed below. Still missing: the event-timed results of the V1 vs V1Streams tests and of `block_forward` (gpu / streams N / e2e N / graph N), and an Nsight Systems timeline.
 Version: "streams"
+
+What was implemented:
+- Stream-aware launchers for the 5 kernels (extra `cudaStream_t` overload; original signatures unchanged).
+- `block_forward streams N`: the batch is split into N slices of sequences; each slice runs the whole block on its own non-blocking stream (`cudaStreamNonBlocking`), with its own cuBLAS handle (`cublasSetStream`); fork/join with events (`cudaEventRecord` / `cudaStreamWaitEvent`). Valid because every op is row-wise or per-sequence, so slices are independent.
+- `block_forward e2e N`: end-to-end time including the activation transfers; N = 0 is the synchronous baseline (pageable memory, `cudaMemcpy`), N >= 1 uses pinned memory (`cudaMallocHost`) + `cudaMemcpyAsync`, so the H2D/D2H copies of one slice overlap the compute of the others (Lecture 10, slides 21-26).
+- `block_forward graph N`: the multi-stream DAG captured once in a CUDA Graph and replayed with `cudaGraphLaunch` (Lecture 10, slide 30).
+- `V1Streams` tests: each kernel split into 4 row slices on 4 non-blocking streams.
+
 Motivation based on profiling:
-TODO
-Results based on profiling:
-TODO
+The v1 kernels leave most of the GPU idle (e.g. LayerNorm 8 blocks / SoftMax 32 blocks / Attention 32 blocks for 48 SMs, achieved occupancy 5-8%). The hypothesis was that running independent slices of the batch on different streams would let kernels execute concurrently and fill the idle SMs, and that pinned memory + async copies would hide the host<->device transfers.
+
+Results based on profiling (Nsight Compute, RTX 5070, B=8, T=128, version 1):
+
+IMPORTANT methodological note: Nsight Compute serializes kernels and replays each one in isolation to collect its counters, so it measures each stream slice ALONE and cannot show any concurrency between streams. These reports therefore show the cost of one slice, not the effect of the streams.
+
+| Kernel | Full kernel: grid x block | Full kernel [us] | 1 slice (1/4): grid x block | 1 slice [us] | 4 slices in series [us] |
+|---|---|---|---|---|---|
+| GELU | 4096 x 256 | 12.04 | 1024 x 256 | 4.63 | 18.5 |
+| Residual | 4096 x 256 (*) | 20.17 | 2048 x 128 | 5.72 | 22.9 |
+| LayerNorm | 8 x 128 | 70.03 | 2 x 128 | 72.58 | 290.3 |
+| SoftMax | 32 x 128 | 45.62 | 8 x 128 | 46.82 | 187.3 |
+| Attention | 32 x 128 | 1657.6 | 8 x 128 | 1388.7 | 5554.8 |
+
+(*) the Residual baseline report was taken with 256-thread blocks, before the block size was changed to 128, so this row compares different block sizes.
+
+| Kernel | DRAM Throughput full -> slice [%] | Achieved Occupancy full -> slice [%] |
+|---|---|---|
+| GELU | 60.7 -> 38.0 | 74.0 -> 73.4 |
+| Residual | 83.5 -> 59.7 | 80.8 -> 76.6 |
+| LayerNorm | 3.3 -> 1.1 | 8.3 -> 8.3 |
+| SoftMax | 9.8 -> 2.8 | 8.2 -> 8.3 |
+| Attention | 0.7 -> 0.4 | 5.6 -> 5.6 |
+
+Observations:
+- **Latency-bound kernels (LayerNorm, SoftMax, Attention v1): one slice takes as long as the whole kernel** (72.6 vs 70.0 us, 46.8 vs 45.6 us). In v1 one thread processes one row (or one query) sequentially, so the kernel time is set by the work of a single thread, not by the number of rows. Splitting the rows into slices shrinks the grid (8 -> 2 blocks in LayerNorm) but not the per-thread work. Even with perfect concurrency, 4 slices on 4 streams take at best about as long as the single unsplit kernel: the 4 concurrent slices together expose exactly the same blocks (same total parallelism) as the original launch.
+- **Attention slice is ~16% faster in isolation** (1388.7 vs 1657.6 us), probably because a slice alone has 4x fewer blocks competing for L1/L2 and memory. When the 4 slices run concurrently that contention comes back, so no real gain is expected from this either.
+- **Memory-bound kernels (GELU, Residual): slices use the memory less efficiently** (GELU DRAM 60.7% -> 38.0%, Residual 83.5% -> 59.7%): smaller grids ramp up and drain relatively more. Since the whole kernel was already close to bandwidth-bound, concurrent slices cannot exceed the bandwidth either; at best they match the unsplit kernel, plus the cost of 4 launches instead of 1.
+- General conclusion: splitting a data-parallel kernel into N concurrent launches cannot expose more parallelism than the single launch already had; it only adds launch/synchronization overhead. Streams pay off when there is DIFFERENT independent work to overlap: (1) host<->device transfers with computation (the `e2e` mode), (2) independent kernels. The block pipeline is a linear chain of dependent ops, so (2) is limited to the batch slices, which, as shown above, do not add parallelism.
+
+Expected results still to be measured (to confirm with event timings / Nsight Systems):
+- `streams N` vs `gpu`: no gain (or slightly slower) for N > 1.
+- `e2e N` vs `e2e 0`: gain from pinned memory (`e2e 1`) and possibly from overlapping the copies (`e2e 4`); small in absolute terms, since input and output are only 1 MB each.
+- `graph N`: lower launch overhead; more relevant after Phase 3, when kernels take ~6 us and launch cost is no longer negligible.
+
 Summary and conclusion:
-TODO
+For this pipeline and these sizes, batch slicing over CUDA streams does not speed up the computation: the v1 kernels are limited by per-thread sequential work (LayerNorm, SoftMax, Attention) or by memory bandwidth (GELU, Residual), and neither limit changes by splitting the rows across streams. The real fix for the idle SMs is in the kernels themselves (Phase 3: e.g. LayerNorm/SoftMax v2 went from ~8% to 44-76% occupancy and became 7.5-11.4x faster). Streams remain useful for overlapping transfers with computation, and CUDA Graphs for reducing the launch overhead of the many short kernels.
 
 ###  Phase 3: Kernel Optimization
 ---
@@ -141,7 +181,42 @@ Future Work: (1) LayerNorm v3 with float4 loads; (2) at pipeline level (Phase 2)
 
 ##### SoftMax Optimization: Online Normalizer
 Version: v3
-TODO
+References: assignment Section 3.3 (SoftMax Forward: online, single-pass softmax); Milakov & Gimelshein, "Online normalizer calculation for softmax", arXiv:1805.02867 (2018), Algorithm 3 and Section 3.1 (parallel online normalizer); Lecture 10-12 (Warp-Level Primitives).
+
+Motivation:
+SoftMax v2 already reads each row only once (row kept in registers), but it still performs two dependent warp reductions: first the row max (5 shuffle steps), and only then the exponentials and their sum (5 more steps). The online normalizer computes the max m and the normalizer d = sum(exp(x - m)) together: two partial results (m1, d1) and (m2, d2) are merged with m = max(m1, m2), d = d1 * exp(m1 - m) + d2 * exp(m2 - m).
+
+Implementation:
+1. Each lane reads its C/32 values (4 for C = 128) into registers and computes its own (m, d).
+2. ONE warp reduction merges the 32 (m, d) pairs with the rule above (`__shfl_xor_sync` of m and d per step; only the pair with the smaller max is rescaled, so one `expf` per step).
+3. Each lane rescales its exponentials from its own max to the row max once: y = e * exp(m_lane - m) / d. The row is written once.
+Same launch configuration as v2 (one warp per row, 256-thread blocks, 512 blocks).
+
+What we expected:
+A small gain at best, possibly none. In the paper the speed-up (up to 1.3x) comes from reducing memory accesses from 4 to 3 per element; v2 already needs only 2 (one read, one write) because the row stays in registers. v3 only shortens the reduction (one 5-step dependency chain instead of two), at the cost of more exponentials (with C = 128: 10 `expf` per lane instead of 4).
+
+Results based on profiling (Nsight Compute, RTX 5070, 51 launches each):
+
+| Metric | SoftMax v1 | SoftMax v2 | SoftMax v3 |
+|---|---|---|---|
+| Duration, mean [us] | 45.62 | 6.12 | 6.10 |
+| Duration, median [us] | 45.66 | 6.08 | 6.05 |
+| Duration, std. dev. [us] | - | 0.19 | 0.27 |
+| Speedup vs v1 | 1.0x | 7.5x | 7.5x |
+| Achieved Occupancy [%] | 8.2 | 76.0 | 73.5 |
+| DRAM Throughput [%] | 9.8 | 53.8 | 55.8 |
+| Compute (SM) Throughput [%] | 3.8 | 31.1 | 38.7 |
+| L1/TEX Cache Throughput [%] | 82.9 | 41.7 | 48.4 |
+| Registers per thread | 40 | 28 | 29 |
+
+Both v2 and v3 pass the correctness test.
+
+Observations:
+- The duration difference between v2 and v3 (6.12 vs 6.10 us, -0.4%) is well below the launch-to-launch standard deviation (0.19-0.27 us): there is no measurable gain.
+- Compute (SM) throughput rose from 31.1% to 38.7%: v3 does more arithmetic (the extra exponentials of the merge), but the kernel is memory-bound (DRAM 54-56%), so the extra work is hidden behind the memory accesses and does not change the time.
+
+Summary and conclusion:
+As predicted, the online normalizer brings no speed-up here. Its benefit, avoiding a second pass over the input, had already been obtained in v2 by keeping the row in registers, and merging the two reductions into one only trades a shorter dependency chain for extra exponentials in a memory-bound kernel. The online normalizer would matter for rows too long to fit in registers (e.g. a softmax over a large vocabulary), where it removes one full read of the input.
 
 #### Optimizing GPU Occupancy
 ---
