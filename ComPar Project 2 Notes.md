@@ -114,21 +114,28 @@ On the RTX 5070 (48 SMs, max 1,536 threads/SM), achieving 100% theoretical occup
 | 512 | 3 | 144 | 100% | Largest per-block resources, highest `__syncthreads()` cost |
 | 256 | 6 | 288 | 100% | Default for GELU/Residual (`4096` blocks = `14.22` waves) |
 | 128 | 12 | 576 | 100% | Default for v1 LN/Softmax/Attention (only `8`/`32` blocks launched!) |
-| 96 | 16 | 768 | 100% | Finer block granularity (tested on Attention v1) |
+| 96 | 16 | 768 | 100% | Finer block granularity (tested on LayerNorm, Softmax, Attention v1) |
 | 64 | 24 | 1,152 | 100% | Finest granularity before hitting max blocks/SM |
 
 *(Non-divisors of 1,536 such as 5, 7, 9, 10, or 11 blocks/SM leave thread slots unused and cannot reach 100% theoretical occupancy.)*
 
-Before rewriting any kernel algorithm, we followed a disciplined **Profiling → Hypothesis → Test → Redesign** loop to test whether block-size tuning alone could raise achieved occupancy:
+Before rewriting any kernel algorithm, we followed a disciplined **Profiling → Hypothesis → Test → Redesign** loop across **all five** baseline (`v1`) kernels to test whether block-size tuning alone (`256 → 128` for element-wise kernels `b576`; `128 → 96` for row/query-wise kernels `b768`) could raise achieved occupancy and performance (Nsight Compute, RTX 5070, 101 launches LN/GELU/Res, 51 Softmax, 21 Attention):
 
-| Kernel | Baseline Config (`v1`) | Baseline Achieved Occ | Block-Size Experiment | New Achieved Occ | Verdict |
-|---|---|---:|---|---:|---|
-| **Attention v1** | `128` threads/block (`32` blocks, 576-slot capacity) | 5.60% (`2.69` warps/SM) | `96` threads/block (`43` blocks, 768-slot capacity; `b768`) | **4.33%** (`2.08` warps/SM) | **Worse (-1.27 pp).** Grid still < 1 block/SM; per-thread serial work + spills dominate. |
-| **Residual v1** | `256` threads/block (`4096` blocks, 288-slot capacity) | 80.76% (`38.76` warps/SM) | `128` threads/block (`8192` blocks, 576-slot capacity; `b576`) | **81.92%** (`39.32` warps/SM) | **Negligible (+1.2 pp).** Already bandwidth-saturated; occupancy is not the bottleneck. |
-| **GELU v1** | `256` threads/block (`4096` blocks, 288-slot capacity) | 74.01% (`35.52` warps/SM) | `128` threads/block (`8192` blocks, 576-slot capacity; `b576`) | **73.94%** (`35.49` warps/SM) | **Flat (-0.07 pp).** Occupancy is already sufficient; needs vectorization/ILP. |
-| **LayerNorm / Softmax v1** | `128` threads/block (`8` / `32` blocks) | 8.3% / 8.2% (`4.0` warps/SM) | *(Same root cause as Attention v1)* | — | **Cannot be fixed by block size:** 1 thread/row exposes too few warps and uncoalesced strided reads. |
+| Kernel | Baseline Config (`v1`) | Baseline Med [us] | Baseline Occ / L1 [%] | Block-Size Sweep (`b576`/`b768`) | New Med [us] (Speedup) | New Occ / L1 [%] | Verdict |
+|---|---|---:|---|---|---:|---|---|
+| **LayerNorm v1** | `8 × 128` (8 SMs active) | 69.95 | 8.32% (`3.99` w) / 84.4% | `11 × 96` (`b768`, 11 SMs active) | **56.93*** (**1.23×**) | **6.05%** (`2.91` w) / **76.2%** | **Occ ↓ (-2.27 pp), time -18.6%:** 3 vs 4 warps/SM relieves L1 thrashing across 11 SMs, but 37 SMs remain idle. |
+| **Softmax v1** | `32 × 128` (32 SMs active) | 45.66 | 8.25% (`3.96` w) / 82.9% | `43 × 96` (`b768`, 43 SMs active) | **36.26** (**1.26×**) | **6.07%** (`2.91` w) / **78.1%** | **Occ ↓ (-2.18 pp), time -20.6%:** spreading 3 warps/SM across 43 SMs boosts GPU mem `52.2→65.2%` & L2 `52.0→63.0%`, but still uncoalesced. |
+| **Attention v1** | `32 × 128` (32 SMs active) | 1,358.9 | 5.60% (`2.69` w) / 54.0% | `43 × 96` (`b768`, 43 SMs active) | **1,270.0*** (**1.07×**) | **4.32%** (`2.08` w) / **45.2%** | **Occ ↓ (-1.27 pp), time -6.5%:** mild L1 relief (`54→45%`), but `scores[]` spills & causal divergence still dominate. |
+| **GELU v1** | `4096 × 256` (`14.22` w/SM) | 11.26 | 74.01% (`35.52` w) / 23.6% | `8192 × 128` (`b576`, `14.22` w/SM) | 11.17 (1.01×) | 73.76% (`35.40` w) / 24.0% | **Flat (-0.25 pp occ):** already saturates all 48 SMs; needs vectorization + ILP (`float4`). |
+| **Residual v1** | `4096 × 256` (`14.22` w/SM) | 15.46 | 80.76% (`38.76` w) / 20.6% | `8192 × 128` (`b576`, `14.22` w/SM) | 15.49* (1.00×) | 81.52% (`39.13` w) / 20.3% | **Flat (+0.76 pp occ):** already DRAM-saturated (`83.6% → 83.5%`); occupancy is not the bottleneck. |
 
-**Key takeaway from Phase 1:** Block-size tuning alone fails across all five kernels. LayerNorm, Softmax, and Attention require **changing parallelization granularity** (1 thread/row or query → 1 warp/row or query + shared-memory tiling), while GELU and Residual require **higher memory efficiency per thread** (`float4` vectorization).
+*\*Outlier-robust medians: `layernorm_forward_b768` has 1 WDDM outlier launch (#79 at `1,105.5 us`, clean mean `56.94 ± 0.40 us`); `attention_forward_b768` has 1 outlier (#6 at `2,796.6 us`, clean mean `1,276.3 ± 20.2 us`); `residual_forward_b576` has 2 outliers (#52 `1,013.2 us`, #76 `656.1 us`, clean mean `15.69 ± 0.58 us`). `softmax_forward_b768` (`36.35 ± 0.34 us`) and `gelu_forward_b576` (`11.99 ± 1.47 us`) have zero outliers.*
+
+**Microarchitectural insight — why `128 → 96` lowered occupancy yet sped up LayerNorm, Softmax, and Attention by `1.07×–1.26×`:**
+- Because all three row/query-wise `v1` grids remain **smaller than 48 SMs** (`8 → 11` blocks in LayerNorm; `32 → 43` blocks in Softmax and Attention), every active SM executes **at most one block**. Shrinking each block from `128` threads (`4` warps) to `96` threads (`3` warps) mechanically reduces active warps per active SM (`4 → 3`, i.e., `8.33% → 6.25%` ceiling, pulled slightly lower to `6.05–6.07%` by the partially filled tail block of 64 active threads = 2 warps, and to `4.32%` in Attention by causal warp divergence).
+- Yet spreading the same rows/queries across **34–37.5% more active SMs** (`8 → 11` SMs in LN; `32 → 43` SMs in Softmax/Attention) puts **25% fewer contending warps onto each active SM's L1 cache**, directly relieving per-SM L1 thrashing (`84.4% → 76.2%` LN, `82.9% → 78.1%` Softmax, `54.0% → 45.2%` Attention) and raising aggregate GPU memory throughput (`13.7% → 16.8%` LN, `52.2% → 65.2%` Softmax, `33.4% → 36.6%` Attention) and SM compute (`1.26% → 1.54%`, `3.82% → 5.10%`, `4.22% → 4.63%`).
+
+**Key takeaway from Phase 1:** Block-size tuning alone cannot resolve any kernel's fundamental bottleneck. On element-wise kernels (`b576`), duration and occupancy are completely flat (`1.00×–1.01×`). On row/query-wise kernels (`b768`), shrinking blocks buys only a modest **`1.07×–1.26×`** L1-contention relief while *lowering* per-SM occupancy to `4.3–6.1%`, leaving `5–37` SMs idle, and failing to fix uncoalesced reads or spills—orders of magnitude short of changing parallelization granularity in Phase 3 (**11.4×** LayerNorm v2, **7.5×** Softmax v2, **18.4×** Attention v3).
 
 ---
 
@@ -484,7 +491,7 @@ Combining **Nsight Systems** for authoritative warm-L2 execution time (`us` and 
 8. **Residual v2 (`float4`, Preset 5):** **1.001x** pipeline (`1.32x` warm-L2 `nsys`, `-0.82 us`; Amdahl-capped at `1.3%` share and `0.89` waves/SM).
 9. **Rejected / Negative Results (validated by profiling):**
    - **Softmax v3 (online normalizer):** **1.00x** (flat) — v2 already reads the row once from registers.
-   - **Block-size sweeps (`b576` / `b768`):** Flat or worse (`5.60% → 4.33%` on Attention v1).
+   - **Block-size sweeps (`b576` / `b768`):** Flat (`1.00×–1.01×`) on GELU/Residual (`b576`); on LN/Softmax/Attention (`b768`, `128 → 96`), spreading blocks across more SMs (`8→11`, `32→43`) relieves per-SM L1 contention for a modest `1.07×–1.26×` speedup while *lowering* per-SM occupancy (`8.3/8.2/5.6% → 6.1/6.1/4.3%`)—far short of Phase 3 algorithmic redesigns (`7.5×–18.4×`).
    - **Attention v2 (KV tiling alone, Preset 3):** **0.826x (21% slower)** — L2 already holds 1 MB K/V; tiling without warp-level parallelism adds barriers & tail cost.
    - **Multi-stream batch slicing (`streams N > 1`):** **1.06x–3.12x slower** — `nsys` proves cuBLAS switches to 52-kernel split-K (`1.79x` more GPU work) while host submission starves the GPU (`1.01x` concurrency, `43.3%` idle; `1.0%` copy-compute overlap in `e2e 4`).
 
